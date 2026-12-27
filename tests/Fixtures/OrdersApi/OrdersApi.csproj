@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net6.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../ApiSupport/ApiSupport.csproj" />
+    <PackageReference Include="Opcenter.Sdk" Version="0.1.0-alpha.7" />
+    <Compile Include="../../../samples/Factory.WebApi/Model/Opcenter/*.cs" Link="Model/Opcenter/%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

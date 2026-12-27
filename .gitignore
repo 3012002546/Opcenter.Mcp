@@ -1,0 +1,9 @@
+bin/
+obj/
+.vs/
+TestResults/
+*.user
+.env*
+artifacts/
+*.local.json
+src/Opcenter.Mcp/plugins/

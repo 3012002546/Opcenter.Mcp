@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsTestProject>true</IsTestProject>
+    <DefaultItemExcludes>$(DefaultItemExcludes);Fixtures/**</DefaultItemExcludes>
+    <IsPackable>false</IsPackable>
+    <CopyDocumentationFilesFromPackages>true</CopyDocumentationFilesFromPackages>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../src/Opcenter.Mcp/Opcenter.Mcp.csproj" />
+    <ProjectReference Include="../samples/Factory.WebApi/Factory.WebApi.csproj" />
+    <ProjectReference Include="Fixtures/OrdersApi/OrdersApi.csproj" ReferenceOutputAssembly="false" OutputItemType="WebFixture" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" PrivateAssets="all" />
+  </ItemGroup>
+  <!-- Windows locks assemblies loaded from disk until the test host exits. -->
+  <Target Name="StageContractFixtures" AfterTargets="Build">
+    <ItemGroup>
+      <Fixture Include="$(TargetDir)Factory.WebApi.dll;$(TargetDir)Factory.WebApi.xml" />
+    </ItemGroup>
+    <Copy SourceFiles="@(Fixture)" DestinationFolder="$(TargetDir)plugins" />
+    <Copy SourceFiles="$(TargetDir)Factory.WebApi.dll" DestinationFolder="$(TargetDir)plugins/sample-only" />
+    <Copy SourceFiles="@(Fixture)" DestinationFolder="$(TargetDir)plugins/duplicate" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(TargetDir)plugins/other" />
+    <Copy SourceFiles="@(WebFixture)" DestinationFolder="$(TargetDir)plugins/main-only" />
+    <Copy SourceFiles="@(WebFixture);@(WebFixture->'%(RootDir)%(Directory)ApiSupport.dll')" DestinationFolder="$(TargetDir)plugins/complete" />
+  </Target>
+</Project>

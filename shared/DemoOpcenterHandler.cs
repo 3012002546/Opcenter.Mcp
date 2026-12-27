@@ -1,0 +1,93 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Web;
+
+namespace Factory.Demo;
+
+// The complete HTTP boundary of the demo. No request is forwarded to a real OP server.
+internal sealed class DemoOpcenterHandler : HttpMessageHandler
+{
+    private const string Root = "/sit-svc/Application/Factory/odata/";
+    private static readonly JsonSerializerOptions Json = new();
+    private readonly ConcurrentDictionary<string, bool> orders = new(StringComparer.Ordinal)
+    {
+        ["WO-1001"] = false,
+        ["WO-1002"] = false,
+        ["MO-2001"] = false
+    };
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var uri = request.RequestUri!;
+        if (request.Method == HttpMethod.Get)
+        {
+            if (uri.AbsolutePath == Root + "Orders") return Read(uri, null);
+            if (uri.AbsolutePath == Root + "OrderView") return Read(uri, null, view: true);
+            if (uri.AbsolutePath == Root + "FindOrders(function=@x)")
+            {
+                var parameters = HttpUtility.ParseQueryString(uri.Query)["@x"];
+                if (parameters == null) return new(HttpStatusCode.BadRequest);
+                using var input = JsonDocument.Parse(parameters);
+                if (input.RootElement.TryGetProperty("Prefix", out var field) && field.GetString() is { } prefix)
+                    return Read(uri, prefix, view: true);
+                return new(HttpStatusCode.BadRequest);
+            }
+        }
+
+        if (request.Method == HttpMethod.Post && uri.AbsolutePath == Root + "ConfirmOrder")
+        {
+            var body = await request.Content!.ReadFromJsonAsync<JsonElement>(cancellationToken: ct);
+            var id = body.GetProperty("command").GetProperty("Order").GetProperty("NId").GetString();
+            if (string.IsNullOrWhiteSpace(id) || !orders.ContainsKey(id)) return Rejected(404);
+            ct.ThrowIfCancellationRequested();
+            // Only one concurrent confirmation can change an unconfirmed order.
+            return orders.TryUpdate(id, true, false) ? Ok(new { Succeeded = true }) : Rejected(409);
+        }
+        return new(HttpStatusCode.NotFound);
+    }
+
+    private HttpResponseMessage Read(Uri uri, string? prefix, bool view = false)
+    {
+        var query = HttpUtility.ParseQueryString(uri.Query);
+        var select = (query["$select"] ?? "").Split(',');
+        if (select.Any(f => f != "NId" && (view || f != "IsConfirmed")))
+            return new(HttpStatusCode.BadRequest);
+
+        var rows = orders.ToArray().AsEnumerable();
+        if (prefix != null)
+            rows = rows.Where(o => o.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+
+        // Only the example expressions are supported. Never return unfiltered data for an unknown filter.
+        var filter = query["$filter"]?.Trim() ?? "";
+        if (filter.Length > 0)
+        {
+            var equal = Regex.Match(filter, @"^NId\s+eq\s+'([A-Za-z0-9-]+)'$");
+            var starts = Regex.Match(filter, @"^startswith\(NId,\s*'([A-Za-z0-9-]+)'\)$");
+            if (equal.Success) rows = rows.Where(o => o.Key == equal.Groups[1].Value);
+            else if (starts.Success) rows = rows.Where(o => o.Key.StartsWith(starts.Groups[1].Value, StringComparison.Ordinal));
+            else return new(HttpStatusCode.BadRequest);
+        }
+
+        var orderBy = query["$orderby"] ?? "";
+        if (orderBy is not ("" or "NId" or "NId asc" or "NId desc") ||
+            !int.TryParse(query["$skip"], out var skip) || !int.TryParse(query["$top"], out var top))
+            return new(HttpStatusCode.BadRequest);
+
+        var sorted = orderBy == "NId desc" ? rows.OrderByDescending(o => o.Key, StringComparer.Ordinal)
+            : rows.OrderBy(o => o.Key, StringComparer.Ordinal);
+        var page = sorted.Skip(skip).Take(top).Select(o => select.ToDictionary(
+            field => field, field => field == "NId" ? (object)o.Key : o.Value));
+        var payload = new Dictionary<string, object> { ["value"] = page };
+        if (query["$count"] == "true") payload["@odata.count"] = rows.Count();
+        return Ok(payload);
+    }
+
+    private static HttpResponseMessage Rejected(int code) => Ok(new { Succeeded = false, Error = new { ErrorCode = code } });
+
+    private static HttpResponseMessage Ok(object value) =>
+        new(HttpStatusCode.OK) { Content = JsonContent.Create(value, options: Json) };
+}

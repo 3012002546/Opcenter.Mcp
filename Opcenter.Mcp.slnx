@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="src/Opcenter.Mcp/Opcenter.Mcp.csproj" />
+  <Project Path="samples/Factory.WebApi/Factory.WebApi.csproj" />
+  <Project Path="tests/Opcenter.Mcp.Tests.csproj" />
+</Solution>

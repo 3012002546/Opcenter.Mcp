@@ -1,0 +1,5 @@
+<Project>
+  <PropertyGroup Condition="Exists('$(MSBuildThisFileDirectory)artifacts')">
+    <RestoreAdditionalProjectSources>$(RestoreAdditionalProjectSources);$(MSBuildThisFileDirectory)artifacts</RestoreAdditionalProjectSources>
+  </PropertyGroup>
+</Project>

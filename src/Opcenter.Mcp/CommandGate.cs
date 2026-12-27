@@ -1,0 +1,118 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using Opcenter.Sdk;
+
+namespace Opcenter.Mcp;
+
+internal sealed record Preview(Guid PreviewId, Guid RequestId, string Target, string BusinessId, string Reason,
+    JsonElement Command, DateTimeOffset ExpiresUtc, bool Enabled);
+
+internal sealed record Receipt(Guid RequestId, string Outcome, int? ErrorCode, Dictionary<string, Guid> Ids,
+    DateTimeOffset TimeUtc);
+
+internal sealed class CommandGate(Connection connection)
+{
+    private sealed record Pending(Preview Preview, Endpoint Endpoint, object Request);
+
+    private readonly Dictionary<Guid, Pending> pending = new();
+    private readonly object sync = new();
+
+    public Preview Prepare(Endpoint endpoint, JsonElement parameters, Guid requestId, string businessId, string reason)
+    {
+        if (requestId == Guid.Empty || string.IsNullOrWhiteSpace(businessId) || businessId.Length > 128 ||
+            string.IsNullOrWhiteSpace(reason) || reason.Length > 256 || businessId.Any(char.IsControl) || reason.Any(char.IsControl))
+            throw new ToolError("Provide a non-empty request UUID, businessId (1–128) and reason (1–256), each on one line.");
+
+        var request = Contract.Bind(endpoint.Input!, parameters);
+        var command = JsonSerializer.SerializeToElement(request, Contract.Json);
+        if (command.GetRawText().Length > 4096) throw new ToolError("Command too long for human review.");
+        var preview = new Preview(Guid.NewGuid(), requestId, endpoint.Target, businessId, reason, command,
+            DateTimeOffset.UtcNow.AddMinutes(5), connection.Enabled);
+
+        lock (sync)
+        {
+            foreach (var id in pending.Where(x => x.Value.Preview.ExpiresUtc <= DateTimeOffset.UtcNow)
+                         .Select(x => x.Key).ToArray()) pending.Remove(id);
+            if (pending.Count >= 64) throw new ToolError("Too many active previews. Wait for expiry.");
+            pending.Add(preview.PreviewId, new Pending(preview, endpoint, request));
+        }
+        return preview;
+    }
+
+    public async Task<Receipt> Execute(Guid previewId, Func<Preview, CancellationToken, Task<bool>> confirm,
+        CancellationToken ct)
+    {
+        Pending? item;
+        lock (sync) pending.Remove(previewId, out item);
+        if (item is null || item.Preview.ExpiresUtc <= DateTimeOffset.UtcNow)
+            throw new ToolError("Preview expired or consumed. Preview again with the same requestId.");
+
+        var p = item.Preview;
+        if (!connection.Enabled) throw new ToolError("Command execution requires Demo or Live mode.");
+        var identity = new { connection.Server, connection.Plant, connection.User, p.RequestId, p.Target, p.BusinessId, p.Reason };
+        var fingerprint = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { identity, p.Command })));
+        var folder = Path.Combine(connection.Directory, "commands");
+        Directory.CreateDirectory(folder);
+        var path = Path.Combine(folder, p.RequestId.ToString("N"));
+        var entry = path + ".request.json";
+        var result = path + ".result.json";
+
+        Receipt Previous()
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllBytes(entry));
+                if (doc.RootElement.GetProperty("fingerprint").GetString() != fingerprint)
+                    throw new ToolError("RequestId conflict. Do not resubmit. Check the original request.");
+                return JsonSerializer.Deserialize<Receipt>(File.ReadAllBytes(result)) ?? throw new JsonException();
+            }
+            catch (Exception e) when (e is IOException or JsonException)
+            {
+                throw new ToolError("Request pending or outcome unknown. Reconcile with Opcenter. Do not resend.");
+            }
+        }
+
+        if (File.Exists(entry)) return Previous();
+        if (!await confirm(p, ct)) throw new ToolError("User confirmation required. Nothing sent.");
+        ct.ThrowIfCancellationRequested();
+        if (p.ExpiresUtc <= DateTimeOffset.UtcNow) throw new ToolError("Preview expired. Nothing sent.");
+
+        // Claim the UUID across processes and persist intent before crossing the network boundary.
+        try
+        {
+            WriteNew(entry, new { identity, fingerprint, approvedUtc = DateTimeOffset.UtcNow });
+        }
+        catch (IOException) when (File.Exists(entry)) { return Previous(); }
+
+        Receipt receipt;
+        try
+        {
+            var response = await item.Endpoint.Send(item.Request, ct);
+            var ids = JsonSerializer.SerializeToElement(response, response.GetType(), Contract.Json)
+                .EnumerateObject().Where(f => f.Name.EndsWith("Id", StringComparison.Ordinal) &&
+                    f.Value.ValueKind == JsonValueKind.String && f.Value.TryGetGuid(out _))
+                .ToDictionary(f => f.Name, f => f.Value.GetGuid());
+            receipt = new Receipt(p.RequestId, response.Succeeded ? "succeeded" : "rejected",
+                response.Error?.ErrorCode, ids, DateTimeOffset.UtcNow);
+        }
+        catch (Exception)
+        {
+            // Even a cancellation can happen after the POST reached Opcenter.
+            receipt = new Receipt(p.RequestId, "unknown", null, new(), DateTimeOffset.UtcNow);
+        }
+
+        try { WriteNew(result, receipt); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            throw new ToolError("Command attempted but receipt storage failed. Reconcile with Opcenter. Do not resend.");
+        }
+        return receipt;
+    }
+
+    private static void WriteNew(string path, object value)
+    {
+        using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        JsonSerializer.Serialize(stream, value);
+        stream.Flush(flushToDisk: true);
+    }
+}
