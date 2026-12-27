@@ -39,7 +39,8 @@ internal sealed record PageQuery(string[] Select, string? Filter = null, string?
 
     public object Result<T>(OpcenterReadResult<T> page)
     {
-        if (!page.Succeeded) throw new ToolError("Opcenter rejected the read or returned no collection.");
+        if (!page.Succeeded) throw new ToolError("Opcenter rejected the read or returned no collection.",
+            page.Error == null ? OpcenterErrorCategory.InvalidResponse : OpcenterErrorCategory.BusinessError);
         // Enforce the projection again even if the upstream ignores $select or $top.
         var rows = page.Value.Take(Top).Select(item =>
         {

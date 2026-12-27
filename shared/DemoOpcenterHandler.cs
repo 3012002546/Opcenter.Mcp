@@ -11,6 +11,35 @@ namespace Factory.Demo;
 internal sealed class DemoOpcenterHandler : HttpMessageHandler
 {
     private const string Root = "/sit-svc/Application/Factory/odata/";
+    internal const string Metadata = @"<edmx:Edmx Version='4.0' xmlns:edmx='http://docs.oasis-open.org/odata/ns/edmx'>
+  <edmx:DataServices>
+    <Schema Namespace='Factory' xmlns='http://docs.oasis-open.org/odata/ns/edm'>
+      <EntityType Name='Row' Abstract='true'>
+        <Key><PropertyRef Name='Id'/></Key>
+        <Property Name='Id' Type='Edm.Guid' Nullable='false'/>
+      </EntityType>
+      <EntityType Name='FactoryOrder' BaseType='Factory.Row'>
+        <Property Name='AId' Type='Edm.Guid' Nullable='false'/>
+        <Property Name='EntityType' Type='Edm.String'/>
+        <Property Name='NId' Type='Edm.String' MaxLength='64'/>
+        <Property Name='IsConfirmed' Type='Edm.Boolean' Nullable='false'/>
+      </EntityType>
+      <EntityType Name='OrderView' BaseType='Factory.Row'>
+        <Property Name='NId' Type='Edm.String'/>
+      </EntityType>
+      <ComplexType Name='OrderReference'><Property Name='NId' Type='Edm.String' Nullable='false'/></ComplexType>
+      <Function Name='FindOrders'>
+        <Parameter Name='Prefix' Type='Edm.String' Nullable='false'/>
+        <ReturnType Type='Collection(Factory.OrderView)'/>
+      </Function>
+      <Action Name='ConfirmOrder'><Parameter Name='Order' Type='Factory.OrderReference' Nullable='false'/></Action>
+      <EntityContainer Name='App'>
+        <EntitySet Name='Orders' EntityType='Factory.FactoryOrder'/>
+        <EntitySet Name='OrderView' EntityType='Factory.OrderView'/>
+      </EntityContainer>
+    </Schema>
+  </edmx:DataServices>
+</edmx:Edmx>";
     private static readonly JsonSerializerOptions Json = new();
     private readonly ConcurrentDictionary<string, bool> orders = new(StringComparer.Ordinal)
     {
@@ -25,6 +54,8 @@ internal sealed class DemoOpcenterHandler : HttpMessageHandler
         var uri = request.RequestUri!;
         if (request.Method == HttpMethod.Get)
         {
+            if (uri.AbsolutePath == Root + "$metadata")
+                return new(HttpStatusCode.OK) { Content = new StringContent(Metadata, System.Text.Encoding.UTF8, "application/xml") };
             if (uri.AbsolutePath == Root + "Orders") return Read(uri, null);
             if (uri.AbsolutePath == Root + "OrderView") return Read(uri, null, view: true);
             if (uri.AbsolutePath == Root + "FindOrders(function=@x)")
@@ -53,7 +84,7 @@ internal sealed class DemoOpcenterHandler : HttpMessageHandler
     private HttpResponseMessage Read(Uri uri, string? prefix, bool view = false)
     {
         var query = HttpUtility.ParseQueryString(uri.Query);
-        var select = (query["$select"] ?? "").Split(',');
+        var select = (query["$select"] ?? "NId").Split(',');
         if (select.Any(f => f != "NId" && (view || f != "IsConfirmed")))
             return new(HttpStatusCode.BadRequest);
 
@@ -74,7 +105,7 @@ internal sealed class DemoOpcenterHandler : HttpMessageHandler
 
         var orderBy = query["$orderby"] ?? "";
         if (orderBy is not ("" or "NId" or "NId asc" or "NId desc") ||
-            !int.TryParse(query["$skip"], out var skip) || !int.TryParse(query["$top"], out var top))
+            !int.TryParse(query["$skip"] ?? "0", out var skip) || !int.TryParse(query["$top"], out var top))
             return new(HttpStatusCode.BadRequest);
 
         var sorted = orderBy == "NId desc" ? rows.OrderByDescending(o => o.Key, StringComparer.Ordinal)

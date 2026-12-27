@@ -56,8 +56,11 @@ switch (mode)
         throw new InvalidOperationException("Opcenter:Mode must be Offline, Demo or Live.");
 }
 
+var cacheMinutes = builder.Configuration.GetValue("Metadata:CacheMinutes", 30);
+if (cacheMinutes is < 0 or > 1440) throw new InvalidOperationException("Metadata:CacheMinutes must be 0–1440.");
+var tools = new Tools(catalog, connection, cacheMinutes);
 builder.Services.AddMcpServer()
-    .WithTools(new Tools(catalog, connection))
+    .WithTools(tools)
     .WithHttpTransport(options => options.SessionMode = HttpServerSessionMode.Stateful);
 
 var app = builder.Build();
@@ -102,6 +105,14 @@ app.MapGet("/diagnostics/assemblies", () => Results.Ok(new
     status, mode, assemblies = diagnostics
 }));
 app.MapMcp("/mcp");
+app.MapGet("/diagnostics/connection", async (string app, string? entity, HttpContext context, CancellationToken ct) =>
+{
+    context.Response.Headers.CacheControl = "no-store";
+    var result = await tools.CheckConnection(app, entity, ct);
+    var data = result.StructuredContent!.Value;
+    return Results.Json(data, statusCode: result.IsError == true
+        ? (data.TryGetProperty("failure", out _) ? 502 : 400) : 200);
+});
 app.Run();
 
 string Required(string key) =>

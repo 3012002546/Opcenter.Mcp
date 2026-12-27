@@ -129,6 +129,10 @@ public sealed class OpcenterTests(ITestOutputHelper log) : IDisposable
         handler.Status = HttpStatusCode.Forbidden;
         var result = await new Tools(Catalog, connection).Query(Entity, new(["NId"], "client-secret"), default);
         Assert.True(result.IsError);
+        var error = result.StructuredContent!.Value;
+        Assert.Equal("Forbidden", error.GetProperty("category").GetString());
+        Assert.Equal(403, error.GetProperty("httpStatusCode").GetInt32());
+        Assert.False(error.GetProperty("retryable").GetBoolean());
         Assert.DoesNotContain("secret", result.StructuredContent.ToString());
         Assert.DoesNotContain("secret", File.ReadAllText(Directory.GetFiles(connection.Directory).Single()));
     }
@@ -175,9 +179,17 @@ public sealed class OpcenterTests(ITestOutputHelper log) : IDisposable
         Assert.Equal(outcome, result.Outcome);
         if (outcome == "succeeded") Assert.Equal(createdId, result.Ids["ConfigurationAppDomainId"]);
         if (outcome == "rejected") Assert.Equal(42, result.ErrorCode);
+        if (outcome == "succeeded") Assert.Null(result.Failure);
+        else
+        {
+            Assert.Equal(outcome == "rejected" ? OpcenterErrorCategory.BusinessError : OpcenterErrorCategory.Network,
+                result.Failure!.Category);
+            Assert.False(result.Failure.Retryable);
+        }
         var restarted = new CommandGate(connection);
         var replay = await restarted.Execute(Prepare(restarted, id).PreviewId, (_, _) => throw new Exception(), default);
         Assert.Equal(outcome, replay.Outcome);
+        Assert.Equal(result.Failure, replay.Failure);
         await Assert.ThrowsAsync<ToolError>(() =>
             restarted.Execute(Prepare(restarted, id, "Changed").PreviewId, Accept, default));
         Assert.Equal(1, handler.Calls);
@@ -317,6 +329,123 @@ public sealed class OpcenterTests(ITestOutputHelper log) : IDisposable
         var page = await tools.Query("Material.MaterialLot", new(["Id"]), default);
         Assert.False(page.IsError);
         Assert.Equal(1, handler.Calls);
+    }
+
+    private static JsonElement Data(CallToolResult result)
+    {
+        Assert.False(result.IsError, result.StructuredContent.ToString());
+        return result.StructuredContent!.Value;
+    }
+
+    [Fact]
+    public async Task CapabilitiesAreLocalAndFreshProbesDoNotExposeRecords()
+    {
+        using var http = Connect(r => r.RequestUri!.AbsolutePath.EndsWith("$metadata")
+            ? DemoOpcenterHandler.Metadata : """{"value":[{"NId":"private-row"}]}""", out var handler);
+        var offline = new Tools(Catalog, connection with { Server = "" });
+        Assert.Equal("Offline", Data(await offline.Capabilities()).GetProperty("mode").GetString());
+        Assert.True((await offline.Metadata("Factory")).IsError);
+        var tools = new Tools(Catalog, connection);
+        async Task<string?> Status() => Data(await tools.Capabilities()).GetProperty("connection").GetProperty("status").GetString();
+        Assert.Equal("NotChecked", await Status());
+        Assert.True((await tools.CheckConnection("../Factory?token=private-token")).IsError);
+        Assert.DoesNotContain("private-token", File.ReadAllText(Directory.GetFiles(connection.Directory).Single()));
+        Assert.Equal(0, handler.Calls);
+        Data(await tools.Metadata("Factory"));
+        var result = Data(await tools.CheckConnection("Factory", "Orders"));
+        Assert.Equal(1, result.GetProperty("query").GetProperty("returnedCount").GetInt32());
+        Assert.DoesNotContain("private-row", result.ToString());
+        Assert.Equal("Verified", await Status());
+        Assert.Equal(3, handler.Calls);
+        handler.Status = HttpStatusCode.Forbidden;
+        var failed = await tools.CheckConnection("Factory");
+        Assert.True(failed.IsError);
+        Assert.Equal("Forbidden", failed.StructuredContent!.Value.GetProperty("failure").GetProperty("category").GetString());
+        Assert.Equal("Failed", await Status());
+        Assert.Equal(4, handler.Calls);
+    }
+
+    private sealed class TestClock : TimeProvider
+    {
+        public DateTimeOffset Now = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    [Fact]
+    public async Task MetadataCacheSeparatesAppsExpiresAndDropsFailedRefreshes()
+    {
+        var xml = DemoOpcenterHandler.Metadata;
+        using var http = Connect(_ => xml, out var handler);
+        var clock = new TestClock();
+        var cache = new MetadataCache(30, clock);
+        Assert.False((await cache.Get("Factory", false, default)).Cached);
+        Assert.True((await cache.Get("Factory", false, default)).Cached);
+        Assert.False((await cache.Get("Other", false, default)).Cached);
+        clock.Now += TimeSpan.FromMinutes(30);
+        Assert.False((await cache.Get("Factory", false, default)).Cached);
+        Assert.Equal(3, handler.Calls);
+        var tools = new Tools(Catalog, connection);
+        Data(await tools.Metadata("Factory"));
+        xml = "<html>private-error</html>";
+        var invalid = await tools.Metadata("Factory", refresh: true);
+        Assert.True(invalid.IsError);
+        Assert.Equal("InvalidResponse", invalid.StructuredContent!.Value.GetProperty("category").GetString());
+        Assert.DoesNotContain("private-error", invalid.StructuredContent.ToString());
+        xml = DemoOpcenterHandler.Metadata;
+        Assert.False(Data(await tools.Metadata("Factory")).GetProperty("cached").GetBoolean());
+        var disabled = new MetadataCache(0);
+        await disabled.Get("Factory", false, default);
+        Assert.False((await disabled.Get("Factory", false, default)).Cached);
+        Assert.Equal(8, handler.Calls);
+    }
+
+    [Fact]
+    public async Task MetadataUsesPublishedNamesKeysAndPagedFieldSelection()
+    {
+        using var http = Connect(_ => DemoOpcenterHandler.Metadata, out var handler);
+        var tools = new Tools(Catalog, connection);
+        Assert.True((await tools.Metadata("Factory", take: 101)).IsError);
+        Assert.True((await tools.Metadata("Factory", fields: ["NId"])).IsError);
+        Assert.Equal(0, handler.Calls);
+        var page = Data(await tools.Metadata("Factory", "Orders", fields: ["Id", "NId"], skip: 1, take: 1));
+        Assert.Equal("Factory.FactoryOrder", page.GetProperty("entityType").GetString());
+        Assert.Equal("Id", page.GetProperty("keys")[0].GetString());
+        Assert.Equal(2, page.GetProperty("total").GetInt32());
+        Assert.Equal(64, page.GetProperty("properties")[0].GetProperty("maxLength").GetInt32());
+        Assert.True((await tools.Metadata("Factory", "Orders", fields: ["bad"])).IsError);
+        Assert.True((await tools.Metadata("Factory", "FactoryOrder")).IsError);
+        Assert.Equal(1, Data(await tools.Metadata("Factory", section: "functions")).GetProperty("total").GetInt32());
+        Assert.Equal(1, handler.Calls);
+    }
+
+    [Fact]
+    public async Task CompareMetadataDistinguishesDifferencesFromMissingEvidence()
+    {
+        var xml = DemoOpcenterHandler.Metadata
+            .Replace("Name='IsConfirmed' Type='Edm.Boolean'", "Name='IsConfirmed' Type='Edm.String'")
+            .Replace("Name='AId'", "Name='SiteId'")
+            .Replace("Name='ConfirmOrder'", "Name='AnotherAction'");
+        using var http = Connect(_ => xml, out var handler);
+        var tools = new Tools(new Catalog([typeof(FindOrders).Assembly]), connection);
+        Data(await tools.Metadata("Factory"));
+        var result = Data(await tools.CompareMetadata("Factory", "Orders"));
+        Assert.True(result.GetProperty("cached").GetBoolean());
+        Assert.Equal("Different", result.GetProperty("status").GetString());
+        var fields = result.GetProperty("fields").EnumerateArray().ToDictionary(f => f.GetProperty("name").GetString()!);
+        Assert.Equal("MissingLocal", fields["SiteId"].GetProperty("status").GetString());
+        Assert.Equal("MissingRemote", fields["AId"].GetProperty("status").GetString());
+        Assert.Contains("Type", fields["IsConfirmed"].GetProperty("differences").ToString());
+        Assert.Contains("MaxLength", fields["NId"].GetProperty("unknown").ToString());
+        Assert.Equal("NotDeclared", Data(await tools.CompareMetadata("Factory", "ConfirmOrder", "command")).GetProperty("status").GetString());
+        var function = Data(await tools.CompareMetadata("Factory", "FindOrders", "function"));
+        Assert.Equal("Prefix", function.GetProperty("fields")[0].GetProperty("name").GetString());
+        Assert.Equal(1, handler.Calls);
+        xml = DemoOpcenterHandler.Metadata;
+        var command = Data(await tools.CompareMetadata("Factory", "ConfirmOrder", "command", refresh: true));
+        Assert.Equal("Unknown", command.GetProperty("status").GetString());
+        Assert.Equal("Order", command.GetProperty("fields")[0].GetProperty("name").GetString());
+        Assert.Equal(2, handler.Calls);
+        Assert.Equal(HttpMethod.Get, handler.Method);
     }
 
     private const string Plugin = "plugins/Factory.WebApi.dll";
@@ -480,6 +609,7 @@ public sealed class OpcenterTests(ITestOutputHelper log) : IDisposable
                 return response.StructuredContent!.Value;
             }
 
+            Assert.Equal(10, (await client.ListToolsAsync(cancellationToken: ct)).Count);
             var standard = await Call("opcenter_describe", new { kind = "entity", target = Entity });
             Assert.Equal("Opcenter.Sdk", standard.GetProperty("assembly").GetString());
             var project = await Call("opcenter_search", new { text = "Factory.", enabledOnly = true });

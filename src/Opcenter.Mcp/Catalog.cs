@@ -4,7 +4,10 @@ using Opcenter.Sdk;
 
 namespace Opcenter.Mcp;
 
-internal sealed class ToolError(string message) : Exception(message);
+internal sealed class ToolError(string message, OpcenterErrorCategory category = OpcenterErrorCategory.InvalidRequest) : Exception(message)
+{
+    public OpcenterErrorCategory Category => category;
+}
 
 internal sealed class Catalog
 {
@@ -14,7 +17,7 @@ internal sealed class Catalog
 
     public Endpoint Get(string kind, string target) =>
         entries.GetValueOrDefault((kind, target))
-        ?? throw new ToolError("Unknown SDK endpoint. Search the catalog for the exact kind and App.Name.");
+        ?? throw new ToolError("Unknown SDK endpoint. Search the catalog for the exact kind and App.Name.", OpcenterErrorCategory.NotFound);
 
     public bool Contains(string kind, string name) => entries.ContainsKey((kind, name));
 
@@ -90,6 +93,10 @@ internal sealed class Catalog
 internal class Endpoint(string kind, string app, string name, Type? input, Type output, Type? definition = null)
 {
     public string Kind => kind;
+
+    public string App => app;
+
+    public string Name => name;
 
     public string Target => $"{app}.{name}";
 

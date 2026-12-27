@@ -8,7 +8,10 @@ internal sealed record Preview(Guid PreviewId, Guid RequestId, string Target, st
     JsonElement Command, DateTimeOffset ExpiresUtc, bool Enabled);
 
 internal sealed record Receipt(Guid RequestId, string Outcome, int? ErrorCode, Dictionary<string, Guid> Ids,
-    DateTimeOffset TimeUtc);
+    DateTimeOffset TimeUtc)
+{
+    public OpcenterFailure? Failure { get; init; }
+}
 
 internal sealed class CommandGate(Connection connection)
 {
@@ -93,12 +96,22 @@ internal sealed class CommandGate(Connection connection)
                     f.Value.ValueKind == JsonValueKind.String && f.Value.TryGetGuid(out _))
                 .ToDictionary(f => f.Name, f => f.Value.GetGuid());
             receipt = new Receipt(p.RequestId, response.Succeeded ? "succeeded" : "rejected",
-                response.Error?.ErrorCode, ids, DateTimeOffset.UtcNow);
+                response.Error?.ErrorCode, ids, DateTimeOffset.UtcNow)
+            {
+                Failure = response.Succeeded ? null : new(OpcenterErrorCategory.BusinessError, null,
+                    "OP 拒绝了命令", "根据业务错误码核对当前状态、参数和权限。")
+            };
         }
-        catch (Exception)
+        catch (Exception ex)
         {
             // Even a cancellation can happen after the POST reached Opcenter.
-            receipt = new Receipt(p.RequestId, "unknown", null, new(), DateTimeOffset.UtcNow);
+            receipt = new Receipt(p.RequestId, "unknown", null, new(), DateTimeOffset.UtcNow)
+            {
+                Failure = OpcenterFailure.FromException(ex, cancelled: ct.IsCancellationRequested) with
+                {
+                    Suggestion = "命令结果未知。先核对 OP 服务端记录，禁止自动重发。"
+                }
+            };
         }
 
         try { WriteNew(result, receipt); }

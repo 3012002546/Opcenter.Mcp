@@ -16,6 +16,6 @@ internal sealed class McpSettings
         var path = demo ? Path.Combine(local, "Demo") : AuditDirectory ?? local;
         if (server.Length > 0 && !Path.IsPathFullyQualified(path))
             throw new InvalidOperationException("Configure an absolute Mcp:AuditDirectory.");
-        return new Connection(server, plant, user, path);
+        return new Connection(server, plant, user, path) { Demo = demo };
     }
 }

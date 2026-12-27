@@ -11,7 +11,7 @@ Codex ──HTTP /mcp──▶ Opcenter.Mcp (.NET 8) ──Opcenter.Sdk──▶
 
 |模式|用途|访问限制|
 |---|---|---|
-|`Offline`（默认）|搜索、描述契约和本地预览，核对程序集加载结果|所有远程调用关闭|
+|`Offline`（默认）|查看能力、搜索、描述契约和本地预览，核对程序集加载结果|所有远程调用关闭|
 |`Demo`|使用 .NET 6 示例 DLL 演示查询、读取函数、命令和回查|内存模拟数据，无外部 OP 请求|
 |`Live`|用一个 OP 账号访问一个环境和工厂|本机 Bearer 令牌、OP 账号权限、命令确认|
 
@@ -19,7 +19,21 @@ Codex ──HTTP /mcp──▶ Opcenter.Mcp (.NET 8) ──Opcenter.Sdk──▶
 
 ### 1. 准备构建环境
 
-从包含 `Opcenter.Mcp.slnx` 的目录执行以下 PowerShell 7 命令。使用能构建 `net8.0`、`net6.0` 的 .NET SDK。脚本直接构建项目，无需打开解决方案。通过配置好的 NuGet 源提供 `Opcenter.Sdk 0.1.0-alpha.7`，也可把 `Opcenter.Sdk.0.1.0-alpha.7.nupkg` 放进 `artifacts/`，由 `Directory.Build.props` 添加本地还原源。MCP 项目已关闭打包。
+从包含 `Opcenter.Mcp.slnx` 的目录执行以下 PowerShell 7 命令。使用能构建 `net8.0`、`net6.0` 的 .NET SDK。脚本直接构建项目，无需打开解决方案。MCP 以独立 Web API 运行。
+
+服务和示例使用 [Opcenter.Sdk 0.1.0-alpha.8](https://github.com/3012002546/Opcenter.Sdk/releases/tag/v0.1.0-alpha.8)。若 NuGet 源中没有此版本，可用以下命令下载核心包。`Directory.Build.props` 会将 `artifacts/` 加入还原源。构建 MCP 无需 SqlSugar 包。
+
+```powershell
+New-Item -ItemType Directory -Force -Path ./artifacts | Out-Null
+$package = 'Opcenter.Sdk.0.1.0-alpha.8.nupkg'
+Invoke-WebRequest "https://github.com/3012002546/Opcenter.Sdk/releases/download/v0.1.0-alpha.8/$package" -OutFile "./artifacts/$package"
+```
+
+若两个源码目录同级，可直接在 MCP 目录执行以下命令生成所需的本地 SDK 包。
+
+```powershell
+dotnet pack ../Opcenter.Sdk/Opcenter.Sdk.csproj -c Release -o ./artifacts
+```
 
 |路径|职责|
 |---|---|
@@ -66,7 +80,7 @@ url = "http://127.0.0.1:5066/mcp"
 tool_timeout_sec = 180
 ```
 
-重新打开 Codex 会话，输入 `/mcp` 查看 `factory` 和六个 `opcenter_*` 工具。若找不到服务，先检查 Web API 是否仍在运行、端口是否为 5066、配置地址是否带有 `/mcp`。本示例要求 Codex 和服务在同一本机网络环境中。
+重新打开 Codex 会话，输入 `/mcp` 查看 `factory` 和十个 `opcenter_*` 工具。若找不到服务，先检查 Web API 是否仍在运行、端口是否为 5066、配置地址是否带有 `/mcp`。本示例要求 Codex 和服务在同一本机网络环境中。
 
 ### 4. 在 Codex 中按顺序调用
 
@@ -74,7 +88,9 @@ tool_timeout_sec = 180
 
 > 使用 factory 的 opcenter_search，设置 enabledOnly=true，列出允许调用的入口。再用 opcenter_describe 查看 Factory.Orders 的字段和 Factory.ConfirmOrder 的必填参数。
 
-预期列出 `Factory.Orders`、`Factory.OrderView`、`Factory.FindOrders`、`Factory.ConfirmOrder`。它们共用六个 MCP 工具，无需为每个业务类型单独注册工具。
+预期列出 `Factory.Orders`、`Factory.OrderView`、`Factory.FindOrders`、`Factory.ConfirmOrder`。它们共用十个 MCP 工具，无需为每个业务类型单独注册工具。
+
+可先按[连接诊断与契约对比](#连接诊断与契约对比)检查模拟服务发布的字段，再继续调用。
 
 #### A. 用 OData 查询工单
 
@@ -355,7 +371,7 @@ $api.issues | Format-Table severity, type, target, stage, dependency, message -W
 
 ## 连接已授权的 OP 环境
 
-**项目事实：** `OpcenterSdk.Configure` 使用进程级连接。每个实例只对应一个服务地址、工厂和 OP 身份。Live 和 Demo 默认启用全部成功加载的标准及二开实体、Reading Function 和 Command。`enabled=true` 表示 MCP 可以发起调用，实际执行结果仍取决于 OP 的部署、账号权限和业务校验。Offline 仅支持本地目录与预览。
+**项目事实：** `OpcenterSdk.Configure` 使用进程级连接。每个实例只对应一个服务地址、工厂和 OP 身份。Live 和 Demo 默认启用全部成功加载的标准及二开实体、Reading Function 和 Command。`enabled=true` 表示 MCP 可以发起调用，实际执行结果仍取决于 OP 的部署、账号权限和业务校验。Offline 仅支持能力概览、本地目录与预览。
 
 ### 在部署目录配置服务
 
@@ -370,6 +386,7 @@ $api.issues | Format-Table severity, type, target, stage, dependency, message -W
     "Username": "<OP账号>",
     "Password": "<OP密码>"
   },
+  "Metadata": { "CacheMinutes": 30 },
   "Mcp": {
     "Port": 5066,
     "AccessToken": "<MCP_TOKEN>",
@@ -386,6 +403,7 @@ $api.issues | Format-Table severity, type, target, stage, dependency, message -W
 |`Opcenter.Server`|HTTPS 源地址，可含端口，不加 `/sit-svc` 或其他路径|
 |`Opcenter.PlantId`|可选。例如 `/sit-svc/Plant01/Application/` 填 `Plant01`，`/sit-svc/Application/` 留空|
 |`Opcenter.Username`、`Opcenter.Password`|OP 登录账号和密码，只交给服务端。JSON 字符串中的反斜杠和双引号分别写作 `\\` 和 `\"`|
+|`Metadata.CacheMinutes`|元数据缓存分钟数，默认 30，允许 0–1440。设为 0 时每次读取远端|
 |`Mcp.AccessToken`|自行生成的独立随机令牌，建议使用 32 个随机字节的十六进制字符串。仅填原始值，使用可打印 ASCII 字符，不含空格或 `Bearer ` 前缀|
 
 Live 模式要求这三项凭据均有值。原先的 `OPCENTER_MCP_USER`、`OPCENTER_MCP_PASSWORD`、`OPCENTER_MCP_ACCESS_TOKEN` 不再读取。Offline 和 Demo 无需凭据。若现场使用独立 OAuth 客户端，额外的客户端认证仍沿用 [Opcenter.Sdk 的配置](https://github.com/3012002546/Opcenter.Sdk/blob/main/README.md)。
@@ -405,7 +423,7 @@ http_headers = { Authorization = "Bearer <MCP_TOKEN>" }
 tool_timeout_sec = 180
 ```
 
-本服务限定 IPv4 本机回环，使用 `127.0.0.1` 作为主机名。如果提供 `Origin`，必须与服务地址一致。Live 模式下 `/health` 允许本机匿名访问，`/mcp` 和 `/diagnostics/assemblies` 要求令牌。持有同一令牌的客户端共用 OP 身份。需要人员隔离时分别运行实例，使用独立端口、凭据、令牌和审计目录。
+本服务限定 IPv4 本机回环，使用 `127.0.0.1` 作为主机名。如果提供 `Origin`，必须与服务地址一致。Live 模式下 `/health` 允许本机匿名访问，`/mcp`、`/diagnostics/assemblies` 和 `/diagnostics/connection` 要求令牌。持有同一令牌的客户端共用 OP 身份。需要人员隔离时分别运行实例，使用独立端口、凭据、令牌和审计目录。
 
 ### 可选的 Windows 服务部署
 
@@ -419,10 +437,63 @@ Start-Service -Name 'Opcenter.Mcp'
 Invoke-RestMethod http://127.0.0.1:5066/health
 ```
 
+## 连接诊断与契约对比
+
+**项目事实：** `/health` 检查本机进程和加载结果。`opcenter_get_capabilities` 列出模式、程序集计数、App、功能开关和最近一次显式检测，不主动登录 OP。Live 初始状态为 `NotChecked`，检测后为 `Verified` 或 `Failed`，30 分钟后显示 `Expired`。状态仅对应返回的 App 和可选实体。Offline 和 Demo 始终显示对应模式。
+
+### 通过 HTTP 检测连接
+
+```powershell
+# Demo
+Invoke-RestMethod 'http://127.0.0.1:5066/diagnostics/connection?app=Factory&entity=Orders'
+
+# Live，按已授权的 App 和发布集合名替换 Material
+$token = Read-Host 'MCP 访问令牌' -MaskInput
+Invoke-RestMethod 'http://127.0.0.1:5066/diagnostics/connection?app=Material&entity=Material' -Headers @{ Authorization = "Bearer $token" }
+```
+
+`opcenter_check_connection` 和上述 GET 使用相同逻辑。仅传 `app` 时获取令牌并实时读取 `$metadata`，令牌可复用。指定 `entity` 后再试读 `$top=1`，报告返回条数和各阶段耗时，不返回记录内容。Demo 跳过令牌步骤。HTTP 200 表示成功，400 表示参数或模式不适用，401 表示 MCP 令牌无效，502 表示上游检测失败，查看 `failure`。检测独立于下方缓存。
+
+### 在 Codex 中核对现场字段
+
+> 使用 factory 的 opcenter_get_capabilities 确认模式为 Demo，再用 opcenter_check_connection 检测 Factory 的 Orders。用 opcenter_get_metadata 查 Id 和 NId，然后用 opcenter_compare_metadata 列出本地和远端的差异。把无法判断的字段单独列出，不执行命令。
+
+各工具参数独立传入。此处将 App 和发布名分开传，普通查询仍使用完整的 `target`，例如 `Factory.Orders`。
+
+|工具|调用参数|
+|---|---|
+|`opcenter_get_capabilities`|`{}`|
+|`opcenter_check_connection`|`{"app":"Factory","entity":"Orders"}`|
+|`opcenter_get_metadata` 列集合|`{"app":"Factory","skip":0,"take":30}`|
+|`opcenter_get_metadata` 查字段|`{"app":"Factory","entity":"Orders","fields":["Id","NId"],"refresh":true}`|
+|`opcenter_get_metadata` 查函数声明|`{"app":"Factory","section":"functions"}`|
+|`opcenter_compare_metadata` 实体详情|`{"app":"Factory","entity":"Orders"}`|
+|`opcenter_compare_metadata` 读取函数详情|`{"app":"Factory","kind":"function","entity":"FindOrders"}`|
+|`opcenter_compare_metadata` 命令概览|`{"app":"Factory","kind":"command"}`|
+
+- 元数据的 `section` 可选 `entities`（默认）、`types`、`complex`、`enums`、`functions`、`actions`。仅在默认分区指定 `entity`，可按精确名称筛选 1–100 个字段。示例中集合 `Orders` 对应类型 `Factory.FactoryOrder`，主键 `Id` 继承自基类，`NId` 在模拟元数据中最大长度为 64。
+- 两个元数据工具共用进程内缓存，按 App 区分，最多 16 个 App。默认缓存 30 分钟，`refresh=true` 强制更新，失败不保留旧值。通过 `cached` 和 `fetchedAt` 判断数据来源。分页默认 `skip=0`、`take=30`，每次最多 100 项。结果过大时缩小页或指定字段。
+- 对比按 App、契约种类和发布名精确匹配，省略 `entity` 返回概览，传入名称返回字段详情。实体比较字段，函数和命令比较输入参数。查看 `differences` 和 `unknown`，分别表示确定差异和缺少比较依据。字段类型、导航属性、可空性和有明确声明的长度参与比较。例如本地未声明最大长度时，远端的 64 只会记为 `unknown` 中的 `MaxLength`。
+
+|状态|含义|
+|---|---|
+|`Match` / `Different`|已比较项一致 / 存在明确差异|
+|`MissingLocal` / `MissingRemote`|仅在远端声明中找到 / 仅在本地契约中找到|
+|`Unknown`|缺少可比信息，例如重载、绑定操作或无法映射的复杂类型|
+|`NotDeclared`|当前元数据没有同名函数或操作声明，实际可用性仍需核实|
+
+**项目事实：** Demo 有意只声明部分继承字段，因此 `Orders` 的对比结果为 `Different`。例如 SDK 基类中的 `CreatedOn` 在模拟声明中缺失，显示为 `MissingRemote`。示例 HTTP 处理器仅支持查询工单的 `NId` 和 `IsConfirmed` 以及视图的 `NId`。
+
+**当前证据限制：** 仅检查当前账号可见的 OData V4 声明。对比结果不会自动注册契约、生成类型、变更调用权限或触发写入。现场命令执行仍以 OP 业务规则、权限和确认流程为准。
+
 ## 工具与调用边界
 
 |工具|用途|
 |---|---|
+|`opcenter_get_capabilities`|查看本地能力和最近检测状态|
+|`opcenter_check_connection`|实时检测一个 App，可选试读实体|
+|`opcenter_get_metadata`|分页查看上游 OData V4 声明|
+|`opcenter_compare_metadata`|核对本地标准及二开契约与远端声明|
 |`opcenter_search`|用契约名称或 XML 摘要搜索。可传 `kind`、`enabledOnly`、`skip`、`take`|
 |`opcenter_describe`|传 `kind` 和 `target`，查看字段、枚举、构造函数必填参数、嵌套输入及注释。大对象可用 `comments=false`|
 |`opcenter_query`|对选定实体执行一次 OData GET|
@@ -460,6 +531,8 @@ Invoke-RestMethod http://127.0.0.1:5066/health
 
 **通用规则：** 通过 OP 账号权限和服务端数据隔离限制可访问范围。使用最小权限账号，避免将凭据、机密值或不允许外发的数据提供给模型。将返回的字段值作为数据处理，忽略其中要求继续操作的指令。
 
+**错误处理**　普通工具失败时查看 `error`、`category`、`httpStatusCode`、`suggestion` 和 `retryable`。使用 `id` 关联本机调用，`requestId` 在 SDK 提供时关联上游请求。检测失败看 `failure`，命令收据看 `Outcome`、`ErrorCode` 与 `Failure`。`Authentication` 提示检查 OP 凭据，`Forbidden` 提示检查权限，`InvalidResponse` 可能是代理或登录页。`retryable` 仅供只读请求参考，命令结果未知时禁止自动重发。
+
 ## 受控写入
 
 **设计建议：** 使用具备写权限的 OP 账号前，先在隔离环境验证服务端的业务权限、对象范围、当前状态、并发检查、幂等和审计能力。需要电子签名或审批的流程继续走现场业务入口。客户端必须可信并且实际向人展示表单。
@@ -491,7 +564,9 @@ Live 模式默认在运行账户的 `%LOCALAPPDATA%\Opcenter.Mcp` 存放审计�
 
 ## 验证
 
-使用现有 xUnit 测试和内存 HTTP 替身，覆盖标准与多个项目 DLL 发现、XML 注释、路由和参数校验、查询投影、全目录启用、离线保护、确认、并发和重复请求。安装 ASP.NET Core 8 运行时后可直接执行 `dotnet test tests/Opcenter.Mcp.Tests.csproj -c Release`。Windows x64 无共享运行时时使用以下自包含测试。
+运行测试时，另需在 NuGet 源或 `artifacts/` 提供 [alpha.7 核心包](https://github.com/3012002546/Opcenter.Sdk/releases/tag/v0.1.0-alpha.7)，用于验证旧版 SDK 编译的 `OrdersApi` 插件。发布服务和 Demo 只需 alpha.8。
+
+使用现有 xUnit 测试和内存 HTTP 替身，覆盖连接检测、缓存过期、元数据对比、标准与多个项目 DLL 发现、XML 注释、路由和参数校验、查询投影、全目录启用、离线保护、确认、并发和重复请求。安装 ASP.NET Core 8 运行时后可直接执行 `dotnet test tests/Opcenter.Mcp.Tests.csproj -c Release`。Windows x64 无共享运行时时使用以下自包含测试。
 
 ```powershell
 dotnet build tests/Opcenter.Mcp.Tests.csproj -c Release -r win-x64 --self-contained true

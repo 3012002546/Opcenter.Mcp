@@ -7,7 +7,7 @@
     <CopyDocumentationFilesFromPackages>true</CopyDocumentationFilesFromPackages>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Opcenter.Sdk" Version="0.1.0-alpha.7" />
+    <PackageReference Include="Opcenter.Sdk" Version="0.1.0-alpha.8" />
     <PackageReference Include="ModelContextProtocol.AspNetCore" Version="2.3.1" />
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.12" />
     <InternalsVisibleTo Include="Opcenter.Mcp.Tests" />

@@ -7,7 +7,7 @@ using Opcenter.Sdk;
 
 namespace Opcenter.Mcp;
 
-internal sealed class Tools(Catalog catalog, Connection connection)
+internal sealed partial class Tools(Catalog catalog, Connection connection, int cacheMinutes = 30)
 {
     private readonly CommandGate commands = new(connection);
     private readonly object logLock = new();
@@ -62,7 +62,7 @@ internal sealed class Tools(Catalog catalog, Connection connection)
             query.Validate(e.Output);
             var request = e.Input == null ? null : Contract.Bind(e.Input, parameters);
             return await e.Read(request, query, ct);
-        });
+        }, ct);
 
     [McpServerTool(Name = "opcenter_preview_command", ReadOnly = true, OpenWorld = false)]
     [Description("Validate an SDK command locally without sending it. Provide a stable requestId UUID per business action, businessId and reason. No credentials or secrets. Review the normalized payload and reuse the same requestId on retries.")]
@@ -95,7 +95,7 @@ internal sealed class Tools(Catalog catalog, Connection connection)
                     value.ValueKind == JsonValueKind.True;
             }, ct));
 
-    private async Task<CallToolResult> Run(string action, string? target, Func<Task<object>> operation)
+    private async Task<CallToolResult> Run(string action, string? target, Func<Task<object>> operation, CancellationToken ct = default)
     {
         var id = Guid.NewGuid();
         var state = "failed";
@@ -103,31 +103,40 @@ internal sealed class Tools(Catalog catalog, Connection connection)
         {
             Audit("started");
             var result = await operation();
-            var data = JsonSerializer.SerializeToElement(result, Contract.Json);
+            var data = JsonSerializer.SerializeToElement(result,
+                action is "check" or "metadata" or "compare" or "capabilities" ? DiagnosticJson : Contract.Json);
             if (data.GetRawText().Length > 65536)
                 throw new ToolError("Result too large. Select fewer fields or rows, or describe with comments=false.");
-            state = result is Receipt receipt ? receipt.Outcome : "ok";
+            state = result switch
+            {
+                Receipt receipt => receipt.Outcome,
+                OpcenterConnectionResult { Succeeded: false } => "failed",
+                _ => "ok"
+            };
             Audit(state);
-            return Reply(data, state is "rejected" or "unknown");
+            return Reply(data, state is "rejected" or "unknown" or "failed");
         }
         catch (Exception ex)
         {
             try { Audit(state); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-            var error = ex switch
+            var failure = ex switch
             {
-                ToolError e => e.Message,
-                OpcenterRequestException e => $"Opcenter request failed: {e.StatusCode}, SDK requestId {e.RequestId}.",
-                OperationCanceledException => "Operation cancelled or timed out.",
-                HttpRequestException => "Connection or authentication failed.",
-                IOException or UnauthorizedAccessException => "Local audit storage unavailable. Check prior command receipts before retrying.",
-                _ => "Operation failed. Check the SDK contract, input types and connection settings."
+                ToolError e => new OpcenterFailure(e.Category, null, e.Message, "核对连接模式、契约和工具输入。"),
+                IOException or UnauthorizedAccessException => new OpcenterFailure(OpcenterErrorCategory.Unknown,
+                    null, "Local audit storage unavailable.", "检查审计目录及已有收据，不要重发命令。"),
+                _ => OpcenterFailure.FromException(ex, readOnly: action is "entity" or "function" or "metadata" or "compare",
+                    cancelled: ct.IsCancellationRequested)
             };
-            return Reply(JsonSerializer.SerializeToElement(new { error, id }), true);
+            return Reply(JsonSerializer.SerializeToElement(new
+            {
+                error = failure.Message, id, failure.Category, failure.HttpStatusCode,
+                failure.RequestId, failure.Suggestion, failure.Retryable
+            }, DiagnosticJson), true);
         }
 
         void Audit(string outcome)
         {
-            if (action is "search" or "describe" || !connection.Enabled) return;
+            if (action is "search" or "describe" or "capabilities" || !connection.Enabled) return;
             var line = JsonSerializer.Serialize(new { id, timeUtc = DateTimeOffset.UtcNow, connection.User,
                 connection.Server, connection.Plant, action, target, outcome });
             lock (logLock)
