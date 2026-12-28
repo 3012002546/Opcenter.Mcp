@@ -17,7 +17,7 @@ namespace Opcenter.Mcp.Tests;
 [OpcenterApp("Other")]
 public sealed class WorkCell : Entity<WorkCell> { }
 
-public sealed class OpcenterTests(ITestOutputHelper log) : IDisposable
+public sealed partial class OpcenterTests(ITestOutputHelper log) : IDisposable
 {
     private const string Entity = "Configuration.ConfigurationAppDomain";
     private const string Function = "Configuration.GetConfigurationKeyList";
@@ -609,7 +609,7 @@ public sealed class OpcenterTests(ITestOutputHelper log) : IDisposable
                 return response.StructuredContent!.Value;
             }
 
-            Assert.Equal(10, (await client.ListToolsAsync(cancellationToken: ct)).Count);
+            Assert.Equal(12, (await client.ListToolsAsync(cancellationToken: ct)).Count);
             var standard = await Call("opcenter_describe", new { kind = "entity", target = Entity });
             Assert.Equal("Opcenter.Sdk", standard.GetProperty("assembly").GetString());
             var project = await Call("opcenter_search", new { text = "Factory.", enabledOnly = true });

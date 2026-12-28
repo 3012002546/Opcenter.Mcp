@@ -40,6 +40,23 @@ internal sealed class DemoOpcenterHandler : HttpMessageHandler
     </Schema>
   </edmx:DataServices>
 </edmx:Edmx>";
+    internal const string OpenApi = @"{
+      ""openapi"":""3.0.3"",
+      ""info"":{""title"":""Factory Demo"",""version"":""1""},
+      ""paths"":{
+        ""/ConfirmOrder"":{""post"":{
+          ""requestBody"":{""required"":true,""content"":{""application/json"":{""schema"":{""$ref"":""#/components/schemas/Request""}}}},
+          ""responses"":{""200"":{""description"":""Command result""}}
+        }},
+        ""/FindOrders(function=@x)"":{""get"":{""responses"":{""200"":{""description"":""Orders""}}}}
+      },
+      ""components"":{""schemas"":{
+        ""Request"":{""type"":""object"",""properties"":{""command"":{""type"":""object"",""properties"":{
+          ""Order"":{""$ref"":""#/components/schemas/Order""}
+        }}}},
+        ""Order"":{""type"":""object"",""required"":[""NId""],""properties"":{""NId"":{""type"":""string"",""maxLength"":64}}}
+      }}
+    }";
     private static readonly JsonSerializerOptions Json = new();
     private readonly ConcurrentDictionary<string, bool> orders = new(StringComparer.Ordinal)
     {
@@ -56,6 +73,8 @@ internal sealed class DemoOpcenterHandler : HttpMessageHandler
         {
             if (uri.AbsolutePath == Root + "$metadata")
                 return new(HttpStatusCode.OK) { Content = new StringContent(Metadata, System.Text.Encoding.UTF8, "application/xml") };
+            if (uri.AbsolutePath == Root + "$openapi")
+                return new(HttpStatusCode.OK) { Content = new StringContent(OpenApi, System.Text.Encoding.UTF8, "application/json") };
             if (uri.AbsolutePath == Root + "Orders") return Read(uri, null);
             if (uri.AbsolutePath == Root + "OrderView") return Read(uri, null, view: true);
             if (uri.AbsolutePath == Root + "FindOrders(function=@x)")

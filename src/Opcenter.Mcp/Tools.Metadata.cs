@@ -12,6 +12,40 @@ internal sealed partial class Tools
     private readonly MetadataCache schemas = new(cacheMinutes);
     private OpcenterConnectionResult? lastProbe;
 
+    [McpServerTool(Name = "opcenter_refresh_catalog", ReadOnly = false, Destructive = false, Idempotent = true)]
+    [Description("Reload remote contract documents and record changes. Specify either an App name or all=true for scheduled Apps. No business writes. Use opcenter_catalog_changes for the full change list.")]
+    public Task<CallToolResult> RefreshCatalog(string? app = null, bool all = false, CancellationToken ct = default) =>
+        Run("refresh", app == null ? "*" : AuditTarget(app, null), async () =>
+        {
+            if (discovery == null) throw new ToolError("Discovery is disabled.");
+            if (all == (app != null)) throw new ToolError("Specify app or all=true.");
+            var batch = await discovery.Refresh(app == null ? null : [app], "manual", ct);
+            if (batch.Apps.Length > 1)
+                return batch with { Apps = batch.Apps.Select(r => r with { Changes = [] }).ToArray() };
+            return batch;
+        }, ct);
+
+    [McpServerTool(Name = "opcenter_catalog_changes", ReadOnly = true, OpenWorld = false)]
+    [Description("List recorded added, removed or modified declarations, newest first. Optional app, kind (entity, command, function), since (ISO 8601), skip and take (1–100). Field prefixes +, - and ~ mean added, removed and modified.")]
+    public Task<CallToolResult> Changes(string? app = null, string? kind = null, DateTimeOffset? since = null,
+        int skip = 0, int take = 30) => Run("changes", app == null ? "*" : AuditTarget(app, null), () =>
+    {
+        if (discovery == null) throw new ToolError("Discovery is disabled.");
+        if (skip < 0 || take is < 1 or > 100 || kind is not (null or "entity" or "command" or "function"))
+            throw new ToolError("Invalid change filter or page.");
+        var changes = discovery.History(app).Where(c => (kind == null || kind == c.Kind) &&
+            (since == null || c.AtUtc >= since)).ToArray();
+        return Task.FromResult<object>(new { total = changes.Length, skip, take, items = changes.Skip(skip).Take(take) });
+    });
+
+    private async Task<(OpcenterMetadata Model, DateTimeOffset At, bool Cached, bool Stale)> Schema(
+        string app, bool refresh, CancellationToken ct)
+    {
+        if (discovery?.Tracks(app) == true) return await discovery.Get(app, refresh, cacheMinutes, ct);
+        var (model, at, cached) = await schemas.Get(app, refresh, ct);
+        return (model, at, cached, false);
+    }
+
     [McpServerTool(Name = "opcenter_get_capabilities", ReadOnly = true, OpenWorld = false)]
     [Description("Summarize local assemblies, Apps, contract counts and the most recent explicit probe. Never contacts OP. Verification applies only to the reported App and optional entity.")]
     public Task<CallToolResult> Capabilities() => Run("capabilities", null, () =>
@@ -36,7 +70,9 @@ internal sealed partial class Tools
                     commands = entries.Count(e => e.Kind == "command"), issues = scan.Issues.Count
                 };
             }),
-            apps = catalog.All.Select(e => e.App).Distinct().Order(StringComparer.Ordinal),
+            apps = catalog.All.Select(e => e.App).Union(discovery?.Apps ?? []).Order(StringComparer.Ordinal),
+            discovery = new { enabled = discovery != null, validateBeforeCommand = discovery?.ValidateBeforeCommand,
+                apps = discovery?.Status() },
             features = new { odata = enabled, readingFunction = enabled, command = enabled,
                 commandConfirmationRequired = true, metadata = enabled, metadataCacheMinutes = cacheMinutes }
         });
@@ -63,9 +99,13 @@ internal sealed partial class Tools
             if (section is not ("entities" or "types" or "complex" or "enums" or "functions" or "actions") ||
                 (entity != null && section != "entities") || (fields != null && (entity == null || fields.Length is < 1 or > 100)))
                 throw new ToolError("Use a supported section. Field selection requires entity and section=entities.");
-            var (model, fetchedAt, cached) = await schemas.Get(app, refresh, ct);
+            var (model, fetchedAt, cached, stale) = await Schema(app, refresh, ct);
             if (entity != null)
             {
+                if (cached && !stale && discovery?.RefreshOnContractMismatch == true && discovery.Tracks(app) &&
+                    (model.GetEntity(entity) is not { } known ||
+                    fields != null && fields.Except(known.Properties.Concat(known.NavigationProperties).Select(p => p.Name)).Any()))
+                    (model, fetchedAt, cached, stale) = await Schema(app, true, ct);
                 var type = model.GetEntity(entity) ?? throw new ToolError("Entity set absent from this App's metadata.",
                     OpcenterErrorCategory.NotFound);
                 var all = type.Properties.Select(p => new { field = p, navigation = false })
@@ -75,7 +115,7 @@ internal sealed partial class Tools
                 var rows = all.Where(p => fields == null || fields.Contains(p.field.Name))
                     .Select(p => new { p.field.Name, p.field.Type, p.field.Nullable, p.field.MaxLength, p.field.Precision,
                         p.field.Scale, p.navigation }).ToArray();
-                return new { app, entity, entityType = type.Name, type.BaseType, type.Keys, fetchedAt, cached,
+                return new { app, entity, entityType = type.Name, type.BaseType, type.Keys, fetchedAt, cached, stale,
                     total = rows.Length, skip, take, properties = rows.Skip(skip).Take(take) };
             }
 
@@ -89,7 +129,7 @@ internal sealed partial class Tools
                 _ => model.EntitySets.Select(e => new { e.Name, entityType = e.EntityType.Name })
             };
             var list = items.ToArray();
-            return new { app, section, fetchedAt, cached, total = list.Length, skip, take, items = list.Skip(skip).Take(take) };
+            return new { app, section, fetchedAt, cached, stale, total = list.Length, skip, take, items = list.Skip(skip).Take(take) };
         }, ct);
 
     [McpServerTool(Name = "opcenter_compare_metadata", ReadOnly = true)]
@@ -100,8 +140,8 @@ internal sealed partial class Tools
         {
             ValidateRemote(app, entity, skip, take);
             if (kind is not ("entity" or "function" or "command")) throw new ToolError("Invalid contract kind.");
-            var (model, fetchedAt, cached) = await schemas.Get(app, refresh, ct);
-            return MetadataComparison.Compare(catalog, model, entity, kind, skip, take, fetchedAt, cached);
+            var (model, fetchedAt, cached, stale) = await Schema(app, refresh, ct);
+            return MetadataComparison.Compare(catalog, model, entity, kind, skip, take, fetchedAt, cached, stale);
         }, ct);
 
     private static string? AuditTarget(string app, string? entity)

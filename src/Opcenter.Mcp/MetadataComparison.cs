@@ -12,7 +12,7 @@ internal static class MetadataComparison
         object? Local, PropertyMetadata? Remote, bool Navigation);
 
     public static object Compare(Catalog catalog, OpcenterMetadata model, string? name, string kind,
-        int skip, int take, DateTimeOffset fetchedAt, bool cached)
+        int skip, int take, DateTimeOffset fetchedAt, bool cached, bool stale = false)
     {
         var local = catalog.All.Where(e => e.App == model.App && e.Kind == kind)
             .ToDictionary(e => e.Name, StringComparer.Ordinal);
@@ -31,14 +31,14 @@ internal static class MetadataComparison
                     unknown = fields.Count(f => f.Unknown.Length > 0)
                 };
             });
-            return new { model.App, kind, fetchedAt, cached, total = names.Length, skip, take, items };
+            return new { model.App, kind, fetchedAt, cached, stale, total = names.Length, skip, take, items };
         }
         if (!local.ContainsKey(name) && !remote.ContainsKey(name))
             throw new ToolError("No matching local or remote name.", OpcenterErrorCategory.NotFound);
         var (state, rows) = Inspect(name);
         return new
         {
-            model.App, kind, name, status = state, fetchedAt, cached,
+            model.App, kind, name, status = state, fetchedAt, cached, stale,
             localType = local.GetValueOrDefault(name)?.Definition.FullName, remoteType = remote.GetValueOrDefault(name)?.Type,
             total = rows.Length, skip, take, fields = rows.Skip(skip).Take(take)
         };

@@ -7,19 +7,27 @@ using Opcenter.Sdk;
 
 namespace Opcenter.Mcp;
 
-internal sealed partial class Tools(Catalog catalog, Connection connection, int cacheMinutes = 30)
+internal sealed partial class Tools(Catalog catalog, Connection connection, int cacheMinutes = 30, CatalogDiscovery? discovery = null)
 {
-    private readonly CommandGate commands = new(connection);
+    private readonly CommandGate commands = new(connection, discovery);
     private readonly object logLock = new();
 
     [McpServerTool(Name = "opcenter_search", ReadOnly = true, OpenWorld = false)]
-    [Description("Search registered standard and project contracts by name or XML summary. kind: entity, function or command. Use the exact App.Name target. enabled means Demo or Live mode. Deployment and Opcenter permissions are checked on use.")]
+    [Description("Search registered and discovered contracts by name or XML summary. kind: entity, function or command. Remote-only entries are informational and disabled. OP validates permissions on use.")]
     public Task<CallToolResult> Search(string text = "", string? kind = null, bool enabledOnly = false,
         int skip = 0, int take = 30) => Run("search", null, () =>
     {
         if (skip < 0 || take is < 1 or > 100) throw new ToolError("Use skip >= 0 and take 1–100.");
-        var entries = catalog.All.Where(e => (kind == null || e.Kind == kind) &&
-            (!enabledOnly || connection.Enabled) && (e.Target.Contains(text, StringComparison.OrdinalIgnoreCase) ||
+        var remote = (discovery?.Remote() ?? []).ToDictionary(x => (x.Contract.Kind, Target: $"{x.App}.{x.Contract.Name}"));
+        var items = catalog.All.Select(e =>
+        {
+            remote.TryGetValue((e.Kind, e.Target), out var match);
+            return new { e.Kind, e.Target, e.Summary, Enabled = connection.Enabled, Remote = (RemoteContract?)match.Contract, match.Stale };
+        }).Concat(remote.Where(x => !catalog.Contains(x.Key.Kind, x.Key.Target))
+            .Select(x => new { x.Key.Kind, x.Key.Target, Summary = (string?)null, Enabled = false,
+                Remote = (RemoteContract?)x.Value.Contract, x.Value.Stale }));
+        var entries = items.Where(e => (kind == null || e.Kind == kind) &&
+            (!enabledOnly || e.Enabled) && (e.Target.Contains(text, StringComparison.OrdinalIgnoreCase) ||
                 e.Summary?.Contains(text, StringComparison.OrdinalIgnoreCase) == true))
             .OrderByDescending(e => e.Target.Equals(text, StringComparison.OrdinalIgnoreCase))
             .ThenBy(e => e.Target, StringComparer.Ordinal).ToArray();
@@ -27,18 +35,25 @@ internal sealed partial class Tools(Catalog catalog, Connection connection, int 
         {
             total = entries.Length,
             items = entries.Skip(skip).Take(take).Select(e => new
-                { kind = e.Kind, target = e.Target, enabled = connection.Enabled, summary = e.Summary })
+                { kind = e.Kind, target = e.Target, enabled = e.Enabled, summary = e.Summary,
+                    remoteSource = e.Remote?.Source, version = e.Remote?.Version, stale = e.Stale })
         });
     });
 
     [McpServerTool(Name = "opcenter_describe", ReadOnly = true, OpenWorld = false)]
-    [Description("Show SDK parameter names, required constructor fields and output fields. Specify kind (entity/function/command) and target (App.Name). Use exact casing.")]
+    [Description("Show registered SDK parameters, output, and current remote declaration if available. Remote-only entries cannot be invoked. Specify kind (entity/function/command) and exact App.Name target.")]
     public Task<CallToolResult> Describe(string kind, string target, bool comments = true) => Run("describe", null, () =>
     {
+        var remote = (discovery?.Remote() ?? []).FirstOrDefault(x => x.Contract.Kind == kind && $"{x.App}.{x.Contract.Name}" == target);
+        var declaration = remote.Contract == null ? null : new { source = remote.Contract.Source,
+            version = remote.Contract.Version, fields = remote.Contract.Fields.Keys, stale = remote.Stale,
+            ambiguous = remote.Contract.Ambiguous };
+        if (declaration != null && !catalog.Contains(kind, target))
+            return Task.FromResult<object>(new { kind, target, enabled = false, declaration });
         var e = catalog.Get(kind, target);
         return Task.FromResult<object>(new
         {
-            kind, target, assembly = e.Definition.Assembly.GetName().Name, enabled = connection.Enabled, summary = e.Summary,
+            kind, target, declaration, assembly = e.Definition.Assembly.GetName().Name, enabled = connection.Enabled, summary = e.Summary,
             parameters = e.Input == null ? null : Contract.Describe(e.Input, true, comments),
             output = Contract.Describe(e.Output, false, comments)
         });
@@ -65,10 +80,11 @@ internal sealed partial class Tools(Catalog catalog, Connection connection, int 
         }, ct);
 
     [McpServerTool(Name = "opcenter_preview_command", ReadOnly = true, OpenWorld = false)]
-    [Description("Validate an SDK command locally without sending it. Provide a stable requestId UUID per business action, businessId and reason. No credentials or secrets. Review the normalized payload and reuse the same requestId on retries.")]
+    [Description("Preview a registered command without submitting it. May read remote contracts. Supply a stable requestId UUID, businessId and reason. Never include secrets. Review the normalized payload.")]
     public Task<CallToolResult> PreviewCommand(string target, JsonObject parameters, Guid requestId, string businessId,
-        string reason) => Run("preview", target, () => Task.FromResult<object>(
-            commands.Prepare(catalog.Get("command", target), JsonSerializer.SerializeToElement(parameters), requestId, businessId, reason)));
+        string reason, CancellationToken ct = default) => Run("preview", target, async () =>
+            await commands.PrepareAsync(catalog.Get("command", target), JsonSerializer.SerializeToElement(parameters),
+                requestId, businessId, reason, ct), ct);
 
     [McpServerTool(Name = "opcenter_execute_command", ReadOnly = false, Destructive = true)]
     [Description("Execute one unexpired preview only with explicit human approval via MCP form. Changes Opcenter. Never retry an unknown outcome or use a new requestId to bypass a conflict.")]
@@ -81,7 +97,7 @@ internal sealed partial class Tools(Catalog catalog, Connection connection, int 
                 {
                     Message = $"确认执行 Opcenter 写入？以下是待核对的数据。\n" +
                         JsonSerializer.Serialize(new { connection.Server, connection.Plant, connection.User,
-                            p.Target, p.RequestId, p.BusinessId, p.Reason, p.Command }, Contract.Json),
+                            p.Target, p.RequestId, p.BusinessId, p.Reason, p.ContractVersion, p.Command }, Contract.Json),
                     RequestedSchema = new()
                     {
                         Properties = new Dictionary<string, ElicitRequestParams.PrimitiveSchemaDefinition>
@@ -104,13 +120,14 @@ internal sealed partial class Tools(Catalog catalog, Connection connection, int 
             Audit("started");
             var result = await operation();
             var data = JsonSerializer.SerializeToElement(result,
-                action is "check" or "metadata" or "compare" or "capabilities" ? DiagnosticJson : Contract.Json);
+                action is "check" or "metadata" or "compare" or "capabilities" or "refresh" or "changes" ? DiagnosticJson : Contract.Json);
             if (data.GetRawText().Length > 65536)
                 throw new ToolError("Result too large. Select fewer fields or rows, or describe with comments=false.");
             state = result switch
             {
                 Receipt receipt => receipt.Outcome,
                 OpcenterConnectionResult { Succeeded: false } => "failed",
+                RefreshBatch { Succeeded: false } => "failed",
                 _ => "ok"
             };
             Audit(state);

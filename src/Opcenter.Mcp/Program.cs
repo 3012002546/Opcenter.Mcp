@@ -21,11 +21,14 @@ var catalog = settings.LoadCatalog(AppContext.BaseDirectory);
 var mode = builder.Configuration["Opcenter:Mode"] ?? "Offline";
 if (builder.Environment.IsEnvironment("Demo") && mode != "Demo")
     throw new InvalidOperationException("The Demo environment only supports Opcenter:Mode=Demo.");
-using var http = new HttpClient(mode == "Demo" ? new DemoOpcenterHandler() : new SocketsHttpHandler
+var discoverySettings = builder.Configuration.GetSection("Discovery").Get<DiscoverySettings>() ?? new();
+discoverySettings.Validate();
+var transport = new DiscoveryTransport(mode == "Demo" ? new DemoOpcenterHandler() : new SocketsHttpHandler
 {
     AllowAutoRedirect = false,
     PooledConnectionLifetime = TimeSpan.FromMinutes(5)
-}) { Timeout = TimeSpan.FromSeconds(30), MaxResponseContentBufferSize = 4 * 1024 * 1024 };
+}, discoverySettings);
+using var http = new HttpClient(transport) { Timeout = TimeSpan.FromSeconds(30), MaxResponseContentBufferSize = 4 * 1024 * 1024 };
 
 OpcenterSdk.MaxEventBodyBytes = 0;
 byte[]? authorization = null;
@@ -58,7 +61,16 @@ switch (mode)
 
 var cacheMinutes = builder.Configuration.GetValue("Metadata:CacheMinutes", 30);
 if (cacheMinutes is < 0 or > 1440) throw new InvalidOperationException("Metadata:CacheMinutes must be 0–1440.");
-var tools = new Tools(catalog, connection, cacheMinutes);
+CatalogDiscovery? discovery = null;
+if (connection.Enabled && discoverySettings.Enabled)
+{
+    discovery = new CatalogDiscovery(discoverySettings, connection, catalog, transport);
+    builder.Services.AddSingleton(discovery);
+    builder.Services.AddSingleton(discoverySettings);
+    builder.Services.AddSingleton(TimeProvider.System);
+    builder.Services.AddHostedService<DiscoveryWorker>();
+}
+var tools = new Tools(catalog, connection, cacheMinutes, discovery);
 builder.Services.AddMcpServer()
     .WithTools(tools)
     .WithHttpTransport(options => options.SessionMode = HttpServerSessionMode.Stateful);
@@ -105,6 +117,31 @@ app.MapGet("/diagnostics/assemblies", () => Results.Ok(new
     status, mode, assemblies = diagnostics
 }));
 app.MapMcp("/mcp");
+app.MapPost("/management/discovery/refresh", async (RefreshRequest body, HttpContext context, CancellationToken ct) =>
+{
+    context.Response.Headers.CacheControl = "no-store";
+    if (discovery == null) return Results.Conflict(new { error = "Discovery is disabled." });
+    if (body.All == (body.Apps != null)) return Results.BadRequest(new { error = "Specify apps or all=true." });
+    try
+    {
+        var batch = await discovery.Refresh(body.Apps, "deployment", ct);
+        app.Logger.LogInformation("Deployment refresh completed for {Count} Apps, succeeded={Succeeded}",
+            batch.Apps.Length, batch.Succeeded);
+        return Results.Json(batch, statusCode: batch.Succeeded ? 200 : 502);
+    }
+    catch (ToolError e) { return Results.BadRequest(new { error = e.Message }); }
+});
+app.MapGet("/diagnostics/discovery", () => Results.Ok(new
+{
+    enabled = discovery != null, apps = discovery?.Status()
+}));
+app.MapGet("/diagnostics/discovery/changes", (string? app, int? skip, int? take) =>
+{
+    if (discovery == null) return Results.Conflict(new { error = "Discovery is disabled." });
+    if (skip < 0 || take is < 1 or > 100 || app != null && !discovery.Tracks(app)) return Results.BadRequest();
+    var changes = discovery.History(app).ToArray();
+    return Results.Ok(new { total = changes.Length, items = changes.Skip(skip ?? 0).Take(take ?? 30) });
+});
 app.MapGet("/diagnostics/connection", async (string app, string? entity, HttpContext context, CancellationToken ct) =>
 {
     context.Response.Headers.CacheControl = "no-store";
@@ -118,3 +155,5 @@ app.Run();
 string Required(string key) =>
     builder.Configuration[key] is { } value && !string.IsNullOrWhiteSpace(value)
         ? value : throw new InvalidOperationException($"Missing {key} in appsettings.json for Live mode.");
+
+internal sealed record RefreshRequest(string[]? Apps = null, bool All = false);

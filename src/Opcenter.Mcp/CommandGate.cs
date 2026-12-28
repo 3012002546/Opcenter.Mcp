@@ -5,7 +5,7 @@ using Opcenter.Sdk;
 namespace Opcenter.Mcp;
 
 internal sealed record Preview(Guid PreviewId, Guid RequestId, string Target, string BusinessId, string Reason,
-    JsonElement Command, DateTimeOffset ExpiresUtc, bool Enabled);
+    JsonElement Command, DateTimeOffset ExpiresUtc, bool Enabled, string? ContractVersion = null);
 
 internal sealed record Receipt(Guid RequestId, string Outcome, int? ErrorCode, Dictionary<string, Guid> Ids,
     DateTimeOffset TimeUtc)
@@ -13,14 +13,23 @@ internal sealed record Receipt(Guid RequestId, string Outcome, int? ErrorCode, D
     public OpcenterFailure? Failure { get; init; }
 }
 
-internal sealed class CommandGate(Connection connection)
+internal sealed class CommandGate(Connection connection, CatalogDiscovery? discovery = null)
 {
     private sealed record Pending(Preview Preview, Endpoint Endpoint, object Request);
 
     private readonly Dictionary<Guid, Pending> pending = new();
     private readonly object sync = new();
 
-    public Preview Prepare(Endpoint endpoint, JsonElement parameters, Guid requestId, string businessId, string reason)
+    public async Task<Preview> PrepareAsync(Endpoint endpoint, JsonElement parameters, Guid requestId,
+        string businessId, string reason, CancellationToken ct)
+    {
+        var version = discovery?.ValidateBeforeCommand == true
+            ? await discovery.CommandVersion(endpoint, false, ct) : null;
+        return Prepare(endpoint, parameters, requestId, businessId, reason, version);
+    }
+
+    public Preview Prepare(Endpoint endpoint, JsonElement parameters, Guid requestId, string businessId, string reason,
+        string? version = null)
     {
         if (requestId == Guid.Empty || string.IsNullOrWhiteSpace(businessId) || businessId.Length > 128 ||
             string.IsNullOrWhiteSpace(reason) || reason.Length > 256 || businessId.Any(char.IsControl) || reason.Any(char.IsControl))
@@ -30,7 +39,7 @@ internal sealed class CommandGate(Connection connection)
         var command = JsonSerializer.SerializeToElement(request, Contract.Json);
         if (command.GetRawText().Length > 4096) throw new ToolError("Command too long for human review.");
         var preview = new Preview(Guid.NewGuid(), requestId, endpoint.Target, businessId, reason, command,
-            DateTimeOffset.UtcNow.AddMinutes(5), connection.Enabled);
+            DateTimeOffset.UtcNow.AddMinutes(5), connection.Enabled, version);
 
         lock (sync)
         {
@@ -77,13 +86,16 @@ internal sealed class CommandGate(Connection connection)
 
         if (File.Exists(entry)) return Previous();
         if (!await confirm(p, ct)) throw new ToolError("User confirmation required. Nothing sent.");
+        if (discovery?.ValidateBeforeCommand == true &&
+            await discovery.CommandVersion(item.Endpoint, true, ct) != p.ContractVersion)
+            throw new ToolError("Command contract changed. Review the new signature and preview again. Nothing sent.");
         ct.ThrowIfCancellationRequested();
         if (p.ExpiresUtc <= DateTimeOffset.UtcNow) throw new ToolError("Preview expired. Nothing sent.");
 
         // Claim the UUID across processes and persist intent before crossing the network boundary.
         try
         {
-            WriteNew(entry, new { identity, fingerprint, approvedUtc = DateTimeOffset.UtcNow });
+            WriteNew(entry, new { identity, fingerprint, p.ContractVersion, approvedUtc = DateTimeOffset.UtcNow });
         }
         catch (IOException) when (File.Exists(entry)) { return Previous(); }
 
