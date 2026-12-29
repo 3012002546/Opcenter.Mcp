@@ -316,14 +316,16 @@ public sealed partial class OpcenterTests(ITestOutputHelper log) : IDisposable
     }
 
     [Fact]
-    public async Task ConnectedCatalogEnablesEveryLoadedStandardAndProjectContract()
+    public async Task LiveWithoutDiscoveryListsAllContractsButOnlyEnablesReads()
     {
         var settings = new McpSettings { Assemblies = [Plugin], AuditDirectory = connection.Directory };
         var catalog = settings.LoadCatalog(AppContext.BaseDirectory);
         var live = settings.Connect(connection.Server, connection.User, connection.Plant);
         var tools = new Tools(catalog, live);
         var result = await tools.Search(enabledOnly: true);
-        Assert.Equal(Catalog.All.Count() + 4, result.StructuredContent!.Value.GetProperty("total").GetInt32());
+        Assert.Equal(Catalog.All.Count() + 4, Data(await tools.Search()).GetProperty("total").GetInt32());
+        Assert.Equal(catalog.All.Count(e => e.Kind != "command"), Data(result).GetProperty("total").GetInt32());
+        Assert.Equal(0, Data(await tools.Search(kind: "command", enabledOnly: true)).GetProperty("total").GetInt32());
 
         using var http = Connect(_ => """{"value":[]}""", out var handler);
         var page = await tools.Query("Material.MaterialLot", new(["Id"]), default);
@@ -424,7 +426,7 @@ public sealed partial class OpcenterTests(ITestOutputHelper log) : IDisposable
         var xml = DemoOpcenterHandler.Metadata
             .Replace("Name='IsConfirmed' Type='Edm.Boolean'", "Name='IsConfirmed' Type='Edm.String'")
             .Replace("Name='AId'", "Name='SiteId'")
-            .Replace("Name='ConfirmOrder'", "Name='AnotherAction'");
+            .Replace("ConfirmOrder", "AnotherAction");
         using var http = Connect(_ => xml, out var handler);
         var tools = new Tools(new Catalog([typeof(FindOrders).Assembly]), connection);
         Data(await tools.Metadata("Factory"));
@@ -533,8 +535,7 @@ public sealed partial class OpcenterTests(ITestOutputHelper log) : IDisposable
     public void MissingOrAmbiguousContractsFailAtStartup()
     {
         Assert.Throws<InvalidOperationException>(() => new Catalog([typeof(McpSettings).Assembly]));
-        Assert.Throws<InvalidOperationException>(() =>
-            new McpSettings { IncludeStandardContracts = false }.LoadCatalog(connection.Directory));
+        Assert.Empty(new McpSettings { IncludeStandardContracts = false }.LoadCatalog(connection.Directory).All);
         Assert.Throws<FileNotFoundException>(() =>
             new McpSettings { Assemblies = ["plugins/missing.dll"] }.LoadCatalog(connection.Directory));
         var settings = new McpSettings
@@ -562,8 +563,16 @@ public sealed partial class OpcenterTests(ITestOutputHelper log) : IDisposable
     [InlineData(false)]
     public async Task RegisteredProjectToolsUseHostSdkAndRequireMcpApproval(bool approve)
     {
-        using var http = Connect(request => request.Method == HttpMethod.Get
-            ? """{"value":[{"NId":"Demo","Internal":"omit"}]}""" : """{"Succeeded":true}""", out var handler);
+        var handler = new Stub(request => request.RequestUri!.AbsolutePath switch
+        {
+            var path when path.EndsWith("$metadata") => DemoOpcenterHandler.Metadata,
+            var path when path.EndsWith("$openapi") => DemoOpcenterHandler.OpenApi,
+            _ => request.Method == HttpMethod.Get ? """{"value":[{"NId":"Demo","Internal":"omit"}]}""" : """{"Succeeded":true}"""
+        });
+        var optionsForDiscovery = new DiscoverySettings { Apps = ["Factory"] };
+        var transport = new DiscoveryTransport(handler, optionsForDiscovery);
+        using var http = new HttpClient(transport);
+        OpcenterSdk.Configure("https://op.invalid", "Plant", http);
         var services = new ServiceCollection();
         services.AddLogging();
         var settings = new McpSettings
@@ -573,7 +582,9 @@ public sealed partial class OpcenterTests(ITestOutputHelper log) : IDisposable
         };
         var catalog = settings.LoadCatalog(AppContext.BaseDirectory);
         var live = settings.Connect(connection.Server, connection.User, connection.Plant);
-        services.AddMcpServer().WithTools(new Tools(catalog, live));
+        var discovery = new CatalogDiscovery(optionsForDiscovery, live, catalog, transport);
+        Assert.True((await discovery.Refresh(null, "startup", default)).Succeeded);
+        services.AddMcpServer().WithTools(new Tools(catalog, live, discovery: discovery));
         await using var provider = services.BuildServiceProvider();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var ct = timeout.Token;
@@ -630,13 +641,13 @@ public sealed partial class OpcenterTests(ITestOutputHelper log) : IDisposable
                 requestId = Guid.NewGuid(), businessId = "Demo", reason = "测试"
             });
             var previewId = preview.GetProperty("PreviewId").GetGuid();
-            Assert.Equal(2, handler.Calls);
+            Assert.Equal(4, handler.Calls);
             var result = await client.CallToolAsync("opcenter_execute_command",
                 new Dictionary<string, object?> { ["previewId"] = previewId }, cancellationToken: ct);
             Assert.Contains("Demo", message);
             Assert.Contains("测试", message);
             Assert.Equal(approve, result.IsError != true);
-            Assert.Equal(approve ? 3 : 2, handler.Calls);
+            Assert.Equal(approve ? 7 : 4, handler.Calls);
             if (approve)
             {
                 Assert.EndsWith("/Factory/odata/ConfirmOrder", handler.Url);

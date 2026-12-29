@@ -14,8 +14,6 @@ internal sealed class ContractLoader(string file) : AssemblyLoadContext(Path.Get
     public static IEnumerable<Assembly> LoadContracts(string root, bool includeStandard, string[] files)
     {
         if (includeStandard) yield return Sdk;
-        if (!includeStandard && files.Length == 0)
-            throw new InvalidOperationException("Enable standard contracts or configure Mcp:Assemblies.");
 
         var plugins = Path.GetFullPath(Path.Combine(root, "plugins")) + Path.DirectorySeparatorChar;
         var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;

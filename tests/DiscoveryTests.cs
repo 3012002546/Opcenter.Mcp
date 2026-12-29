@@ -48,7 +48,7 @@ public sealed partial class OpcenterTests
                 Conditional++;
                 if (Unchanged) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotModified));
             }
-            var result = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(api ? OpenApi : Metadata) };
+            var result = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(api ? (path.Contains("/Other/") ? OpenApi.Replace("/Factory/", "/Other/") : OpenApi) : Metadata) };
             result.Headers.ETag = new EntityTagHeaderValue("\"version-1\"");
             return Task.FromResult(result);
         }
@@ -73,6 +73,7 @@ public sealed partial class OpcenterTests
         TimeProvider? clock = null)
     {
         settings ??= new();
+        if (settings.Apps.Length == 0 && settings.LoadMode == null) settings = settings with { Apps = ["Factory"] };
         var handler = new DiscoveryTransport(server, settings);
         var http = new HttpClient(handler);
         OpcenterSdk.Configure(connection.Server, connection.Plant, http, server.RequireAuth ? "mock" : null,
@@ -96,7 +97,7 @@ public sealed partial class OpcenterTests
         Assert.True(first.GetProperty("hasOpenApi").GetBoolean());
         Assert.Empty(discovery.History(null));
         server.Metadata = server.Metadata.Replace("MaxLength='64'", "MaxLength='128'")
-            .Replace("Name='FindOrders'", "Name='FindOrdersV2'")
+            .Replace("FindOrders", "FindOrdersV2")
             .Replace("</EntityContainer>", "<EntitySet Name='ExtraOrders' EntityType='Factory.FactoryOrder'/></EntityContainer>");
         server.OpenApi = server.OpenApi.Replace("FindOrders", "FindOrdersV2");
         var batch = await discovery.Refresh(["Factory"], "deployment", default);
@@ -107,9 +108,9 @@ public sealed partial class OpcenterTests
         Assert.Contains(changes, c => c.Name == "FindOrders" && c.Change == "removed");
         Assert.Contains(changes, c => c.Name == "FindOrdersV2" && c.Change == "added");
         Assert.Equal(2, Data(await tools.Changes("Factory", "function")).GetProperty("total").GetInt32());
-        Assert.False(Data(await tools.Describe("entity", "Factory.ExtraOrders")).GetProperty("enabled").GetBoolean());
+        Assert.True(Data(await tools.Describe("entity", "Factory.ExtraOrders")).GetProperty("enabled").GetBoolean());
         Assert.Equal(1, Data(await tools.Search("ExtraOrders")).GetProperty("total").GetInt32());
-        Assert.Equal(0, Data(await tools.Search("ExtraOrders", enabledOnly: true)).GetProperty("total").GetInt32());
+        Assert.Equal(1, Data(await tools.Search("ExtraOrders", enabledOnly: true)).GetProperty("total").GetInt32());
         Assert.Equal(128, Data(await tools.Metadata("Factory", "Orders", fields: ["NId"]))
             .GetProperty("properties")[0].GetProperty("maxLength").GetInt32());
         Assert.Equal(4, server.Gets);
@@ -233,7 +234,7 @@ public sealed partial class OpcenterTests
     [Fact]
     public async Task UnrelatedChangeDoesNotInvalidateCommandAndReceiptsStillReplay()
     {
-        var server = new Deployment { ApiStatus = HttpStatusCode.NotFound };
+        var server = new Deployment();
         using var http = Setup(server, out var discovery);
         var gate = new CommandGate(connection, discovery);
         var requestId = Guid.NewGuid();

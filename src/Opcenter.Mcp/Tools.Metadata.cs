@@ -41,7 +41,7 @@ internal sealed partial class Tools
     private async Task<(OpcenterMetadata Model, DateTimeOffset At, bool Cached, bool Stale)> Schema(
         string app, bool refresh, CancellationToken ct)
     {
-        if (discovery?.Tracks(app) == true) return await discovery.Get(app, refresh, cacheMinutes, ct);
+        if (discovery != null) return await discovery.Get(app, refresh, cacheMinutes, ct);
         var (model, at, cached) = await schemas.Get(app, refresh, ct);
         return (model, at, cached, false);
     }
@@ -71,9 +71,11 @@ internal sealed partial class Tools
                 };
             }),
             apps = catalog.All.Select(e => e.App).Union(discovery?.Apps ?? []).Order(StringComparer.Ordinal),
-            discovery = new { enabled = discovery != null, validateBeforeCommand = discovery?.ValidateBeforeCommand,
+            discovery = new { enabled = discovery != null, loadMode = discovery?.LoadMode, validateBeforeCommand = discovery != null,
+                published = discovery?.Remote().GroupBy(e => e.Kind).ToDictionary(g => g.Key, g => new
+                    { total = g.Count(), enabled = g.Count(e => e.Enabled) }),
                 apps = discovery?.Status() },
-            features = new { odata = enabled, readingFunction = enabled, command = enabled,
+            features = new { odata = enabled, readingFunction = enabled, command = enabled && (connection.Demo || discovery != null),
                 commandConfirmationRequired = true, metadata = enabled, metadataCacheMinutes = cacheMinutes }
         });
     });
@@ -141,6 +143,9 @@ internal sealed partial class Tools
             ValidateRemote(app, entity, skip, take);
             if (kind is not ("entity" or "function" or "command")) throw new ToolError("Invalid contract kind.");
             var (model, fetchedAt, cached, stale) = await Schema(app, refresh, ct);
+            if (discovery != null && !stale && catalog.Scans.Any(scan => scan.Source == typeof(OpcenterSdk).Assembly) &&
+                !catalog.All.Any(e => e.App == app && e.Kind == kind && e.Definition.Assembly != typeof(OpcenterSdk).Assembly))
+                return MetadataComparison.CompareSdk(OpcenterSdk.Catalog, app, entity, kind, skip, take, fetchedAt, cached);
             return MetadataComparison.Compare(catalog, model, entity, kind, skip, take, fetchedAt, cached, stale);
         }, ct);
 

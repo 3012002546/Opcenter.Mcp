@@ -19,6 +19,8 @@ internal sealed class Catalog
         entries.GetValueOrDefault((kind, target))
         ?? throw new ToolError("Unknown SDK endpoint. Search the catalog for the exact kind and App.Name.", OpcenterErrorCategory.NotFound);
 
+    public Endpoint? Find(string kind, string name) => entries.GetValueOrDefault((kind, name));
+
     public bool Contains(string kind, string name) => entries.ContainsKey((kind, name));
 
     public List<AssemblyScan> Scans { get; } = [];

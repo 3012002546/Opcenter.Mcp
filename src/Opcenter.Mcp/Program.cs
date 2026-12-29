@@ -13,9 +13,12 @@ var builder = WebApplication.CreateBuilder(new WebApplicationOptions
 });
 builder.Services.AddWindowsService(options => options.ServiceName = "Opcenter.Mcp");
 var settings = builder.Configuration.GetRequiredSection("Mcp").Get<McpSettings>()!;
-if (settings.Port is < 1 or > 65535) throw new InvalidOperationException("Invalid Mcp:Port.");
-var origin = $"http://127.0.0.1:{settings.Port}";
-builder.WebHost.UseUrls(origin);
+// In-process IIS uses its own site bindings. Only standalone Kestrel opens this port.
+builder.WebHost.ConfigureKestrel(options =>
+{
+    if (settings.Port is < 1 or > 65535) throw new InvalidOperationException("Invalid Mcp:Port.");
+    options.Listen(IPAddress.Any, settings.Port);
+});
 
 var catalog = settings.LoadCatalog(AppContext.BaseDirectory);
 var mode = builder.Configuration["Opcenter:Mode"] ?? "Offline";
@@ -28,9 +31,11 @@ var transport = new DiscoveryTransport(mode == "Demo" ? new DemoOpcenterHandler(
     AllowAutoRedirect = false,
     PooledConnectionLifetime = TimeSpan.FromMinutes(5)
 }, discoverySettings);
-using var http = new HttpClient(transport) { Timeout = TimeSpan.FromSeconds(30), MaxResponseContentBufferSize = 4 * 1024 * 1024 };
+using var http = new HttpClient(transport) { Timeout = TimeSpan.FromSeconds(30), MaxResponseContentBufferSize = 32 * 1024 * 1024 };
 
 OpcenterSdk.MaxEventBodyBytes = 0;
+var cacheMinutes = builder.Configuration.GetValue("Metadata:CacheMinutes", 30);
+if (cacheMinutes is < 0 or > 1440) throw new InvalidOperationException("Metadata:CacheMinutes must be 0–1440.");
 byte[]? authorization = null;
 Connection connection;
 switch (mode)
@@ -40,31 +45,39 @@ switch (mode)
         break;
     case "Demo":
         connection = settings.Connect("https://factory.invalid", "demo-operator", "", demo: true);
-        OpcenterSdk.Configure(connection.Server, httpClient: http);
         break;
     case "Live":
-        var server = builder.Configuration["Opcenter:Server"];
-        if (!Uri.TryCreate(server, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
-            uri.AbsolutePath != "/" || uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0)
-            throw new InvalidOperationException("Opcenter:Server must be an HTTPS origin.");
+        var server = HttpEndpoints.OpcenterServer(builder.Configuration["Opcenter:Server"]);
         var token = Required("Mcp:AccessToken");
         if (token.Any(c => c <= ' ' || c >= 127))
             throw new InvalidOperationException("Mcp:AccessToken must be a single ASCII token without the Bearer prefix.");
         authorization = Encoding.UTF8.GetBytes("Bearer " + token);
-        connection = settings.Connect(uri.GetLeftPart(UriPartial.Authority), Required("Opcenter:Username"),
+        connection = settings.Connect(server, Required("Opcenter:Username"),
             builder.Configuration["Opcenter:PlantId"]?.Trim() ?? "");
-        OpcenterSdk.Configure(connection.Server, connection.Plant, http, connection.User, Required("Opcenter:Password"));
         break;
     default:
         throw new InvalidOperationException("Opcenter:Mode must be Offline, Demo or Live.");
 }
 
-var cacheMinutes = builder.Configuration.GetValue("Metadata:CacheMinutes", 30);
-if (cacheMinutes is < 0 or > 1440) throw new InvalidOperationException("Metadata:CacheMinutes must be 0–1440.");
+if (connection.Enabled)
+    OpcenterSdk.Configure(o =>
+    {
+        o.ServerAddress = connection.Server;
+        o.PlantId = connection.Plant;
+        o.HttpClient = http;
+        o.LoadMode = discoverySettings.Mode;
+        o.Apps = discoverySettings.Apps;
+        o.CacheDuration = TimeSpan.FromMinutes(Math.Max(1, cacheMinutes)); // A zero TTL is enforced by Find before each call.
+        if (!connection.Demo)
+        {
+            o.Username = connection.User;
+            o.Password = Required("Opcenter:Password");
+        }
+    });
 CatalogDiscovery? discovery = null;
 if (connection.Enabled && discoverySettings.Enabled)
 {
-    discovery = new CatalogDiscovery(discoverySettings, connection, catalog, transport);
+    discovery = new CatalogDiscovery(discoverySettings, connection, catalog, transport, cacheMinutes: cacheMinutes);
     builder.Services.AddSingleton(discovery);
     builder.Services.AddSingleton(discoverySettings);
     builder.Services.AddSingleton(TimeProvider.System);
@@ -77,13 +90,11 @@ builder.Services.AddMcpServer()
 
 var app = builder.Build();
 if (mode == "Live")
-    app.Logger.LogInformation("All {Count} loaded contracts are enabled. Opcenter permissions apply. Commands require approval.", catalog.All.Count());
+    app.Logger.LogInformation("Loaded {Count} local contracts. Opcenter permissions apply. Commands require approval.", catalog.All.Count());
 app.Use(async (context, next) =>
 {
     var request = context.Request;
-    if (context.Connection.RemoteIpAddress is not { } ip || !IPAddress.IsLoopback(ip) ||
-        request.Host.Host != "127.0.0.1" || (request.Host.Port ?? 80) != settings.Port ||
-        (request.Headers.TryGetValue("Origin", out var value) && value != origin))
+    if (!HttpEndpoints.IsSameOrigin(request))
     {
         context.Response.StatusCode = StatusCodes.Status403Forbidden;
         return;
@@ -112,10 +123,26 @@ var diagnostics = catalog.Scans.Select(scan =>
 var degraded = diagnostics.Any(d => d.issues.Any(i => i.Severity == "error"));
 var status = degraded ? "degraded" : "ok";
 app.MapGet("/health", () => Results.Ok(new { status, mode, contracts = counts }));
-app.MapGet("/diagnostics/assemblies", () => Results.Ok(new
+app.MapGet("/diagnostics/assemblies", () =>
 {
-    status, mode, assemblies = diagnostics
-}));
+    var available = discovery?.Remote().Where(e => e.Enabled).Select(e => (e.Kind, e.Target)).ToHashSet();
+    var assemblies = diagnostics.Select(d => new
+    {
+        d.assembly, d.file, d.contractCount, d.issues,
+        contracts = d.contracts.Select(e => new
+        {
+            e.kind, e.target,
+            enabled = e.enabled && (available?.Contains((e.kind, e.target)) ?? (e.kind != "command" || connection.Demo))
+        })
+    });
+    return Results.Ok(new { status, mode, assemblies });
+});
+app.MapGet("/diagnostics/calls", (int? take, HttpContext context) =>
+{
+    context.Response.Headers.CacheControl = "no-store";
+    if (take is < 1 or > 100) return Results.BadRequest();
+    return Results.Ok(new { items = tools.Recent(take ?? 30) });
+});
 app.MapMcp("/mcp");
 app.MapPost("/management/discovery/refresh", async (RefreshRequest body, HttpContext context, CancellationToken ct) =>
 {
@@ -133,7 +160,7 @@ app.MapPost("/management/discovery/refresh", async (RefreshRequest body, HttpCon
 });
 app.MapGet("/diagnostics/discovery", () => Results.Ok(new
 {
-    enabled = discovery != null, apps = discovery?.Status()
+    enabled = discovery != null, loadMode = discoverySettings.Mode.ToString(), apps = discovery?.Status()
 }));
 app.MapGet("/diagnostics/discovery/changes", (string? app, int? skip, int? take) =>
 {

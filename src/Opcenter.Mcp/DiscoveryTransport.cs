@@ -1,100 +1,67 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
-using Opcenter.Sdk;
 
 namespace Opcenter.Mcp;
 
-// Only discovery reads are paired. Token requests, probes and ordinary SDK calls pass through unchanged.
+// The SDK owns discovery, parsing and contract caching. Keep only HTTP validators
+// for scheduled polls, scoped to this transport and the exact document URI.
 internal sealed class DiscoveryTransport(HttpMessageHandler inner, DiscoverySettings settings) : DelegatingHandler(inner)
 {
-    internal sealed record Document(byte[] Data, EntityTagHeaderValue? ETag, DateTimeOffset? Modified);
-    internal sealed record Documents(Document Edm, Document? Api)
-    {
-        public bool SameContent(Documents previous) =>
-            Edm.Data.AsSpan().SequenceEqual(previous.Edm.Data) &&
-            (Api == null ? previous.Api == null :
-                previous.Api != null && Api.Data.AsSpan().SequenceEqual(previous.Api.Data));
-    }
-    private sealed class Scope(Documents? previous, bool conditional)
-    {
-        public Documents? Previous => previous;
-        public bool Conditional => conditional;
-        public Documents? Result { get; set; }
-    }
+    private sealed record Document(byte[] Data, EntityTagHeaderValue? ETag, DateTimeOffset? Modified);
+    private readonly ConcurrentDictionary<Uri, Document> documents = new();
+    private readonly AsyncLocal<bool> polling = new();
 
-    private readonly AsyncLocal<Scope?> active = new();
-
-    public async Task<(OpcenterMetadata Model, Documents Files)> Read(
-        string app, Documents? previous, bool conditional, CancellationToken ct)
+    public async Task<T> Poll<T>(bool conditional, Func<Task<T>> request)
     {
-        var scope = new Scope(previous, conditional);
-        active.Value = scope;
-        try
-        {
-            var model = await OpcenterSdk.GetMetadataAsync(app, ct);
-            return (model, scope.Result ?? throw new InvalidDataException("Discovery transport not connected."));
-        }
-        finally { active.Value = null; }
+        var previous = polling.Value;
+        polling.Value = conditional;
+        try { return await request(); }
+        finally { polling.Value = previous; }
     }
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
-        var scope = active.Value;
-        if (scope == null || request.Method != HttpMethod.Get || request.RequestUri is not { } uri ||
-            !uri.AbsolutePath.EndsWith("/odata/$metadata", StringComparison.Ordinal))
-            return await base.SendAsync(request, ct);
-
-        var prior = scope.Previous;
-        Condition(request, scope.Conditional ? prior?.Edm : null);
-        using var response = await base.SendAsync(request, ct);
-        if (!response.IsSuccessStatusCode && response.StatusCode != HttpStatusCode.NotModified)
-            return new HttpResponseMessage(response.StatusCode) { RequestMessage = request };
-        var edm = await Buffer(response, scope.Conditional ? prior?.Edm : null, ct);
-        Document? api = null;
-        if (settings.LoadOpenApi)
+        var uri = request.RequestUri!;
+        bool api = uri.AbsolutePath.EndsWith("/$openapi", StringComparison.Ordinal);
+        if (request.Method != HttpMethod.Get || !(api || uri.AbsolutePath.EndsWith("/$metadata", StringComparison.Ordinal)))
         {
-            // Fixed relative paths on the authenticated App only. No URL from configuration or the document is followed.
-            using var companion = new HttpRequestMessage(HttpMethod.Get,
-                new Uri(uri, settings.OpenApiPath == "$openapi" ? "../$openapi" : "$openapi"));
-            companion.Headers.Authorization = request.Headers.Authorization;
-            companion.Headers.Accept.ParseAdd("application/json");
-            Condition(companion, scope.Conditional ? prior?.Api : null);
-            using var reply = await base.SendAsync(companion, ct);
-            if (reply.StatusCode is not (HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed or HttpStatusCode.NotImplemented)
-                || prior?.Api != null || settings.RequireOpenApi)
+            var response = await base.SendAsync(request, ct);
+            try
             {
-                if (!reply.IsSuccessStatusCode && reply.StatusCode != HttpStatusCode.NotModified)
-                    return new HttpResponseMessage(reply.StatusCode) { RequestMessage = request };
-                api = await Buffer(reply, scope.Conditional ? prior?.Api : null, ct);
+                await response.Content.LoadIntoBufferAsync(4 * 1024 * 1024);
+                return response;
             }
+            catch { response.Dispose(); throw; }
         }
-        scope.Result = new(edm, api);
-        return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(edm.Data), RequestMessage = request };
-    }
 
-    private static void Condition(HttpRequestMessage message, Document? previous)
-    {
-        message.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true };
-        if (previous?.ETag != null) message.Headers.IfNoneMatch.Add(previous.ETag);
-        else if (previous?.Modified != null) message.Headers.IfModifiedSince = previous.Modified;
-    }
+        if (api && !settings.LoadOpenApi) return new(HttpStatusCode.NotFound);
+        if (api && settings.OpenApiPath == "$openapi" && uri.AbsolutePath.EndsWith("/odata/$openapi", StringComparison.Ordinal))
+            request.RequestUri = uri = new Uri(uri, "../$openapi");
 
-    private static async Task<Document> Buffer(HttpResponseMessage response, Document? previous, CancellationToken ct)
-    {
-        if (response.StatusCode == HttpStatusCode.NotModified)
-            return previous?.ETag != null || previous?.Modified != null ? previous :
-                throw new InvalidDataException("Unexpected 304 without a validator.");
-        const int limit = 4 * 1024 * 1024;
-        if (response.Content.Headers.ContentLength > limit) throw new InvalidDataException("Document too large.");
-        await using var stream = await response.Content.ReadAsStreamAsync(ct);
-        using var buffer = new MemoryStream();
-        var block = new byte[16384];
-        int count;
-        while ((count = await stream.ReadAsync(block, ct)) > 0)
+        request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true };
+        Document? prior = null;
+        if (polling.Value && documents.TryGetValue(uri, out prior))
         {
-            if (buffer.Length + count > limit) throw new InvalidDataException("Document too large.");
-            buffer.Write(block, 0, count);
+            if (prior.ETag != null) request.Headers.IfNoneMatch.Add(prior.ETag);
+            else request.Headers.IfModifiedSince = prior.Modified;
         }
-        return new(buffer.ToArray(), response.Headers.ETag, response.Content.Headers.LastModified);
+        var reply = await base.SendAsync(request, ct);
+        if (reply.StatusCode == HttpStatusCode.NotModified && prior != null)
+        {
+            reply.Dispose();
+            return new(HttpStatusCode.OK) { Content = new ByteArrayContent(prior.Data), RequestMessage = request };
+        }
+        try
+        {
+            if (reply.IsSuccessStatusCode && (reply.Headers.ETag != null || reply.Content.Headers.LastModified != null))
+            {
+                await reply.Content.LoadIntoBufferAsync(api ? 32 * 1024 * 1024 : 4 * 1024 * 1024);
+                documents[uri] = new(await reply.Content.ReadAsByteArrayAsync(ct), reply.Headers.ETag, reply.Content.Headers.LastModified);
+            }
+            else documents.TryRemove(uri, out _);
+            return reply;
+        }
+        catch { reply.Dispose(); throw; }
     }
 }

@@ -28,12 +28,16 @@ internal sealed class DemoOpcenterHandler : HttpMessageHandler
         <Property Name='NId' Type='Edm.String'/>
       </EntityType>
       <ComplexType Name='OrderReference'><Property Name='NId' Type='Edm.String' Nullable='false'/></ComplexType>
+      <ComplexType Name='FindRequest'><Property Name='Prefix' Type='Edm.String' Nullable='false'/></ComplexType>
+      <ComplexType Name='ConfirmRequest'><Property Name='Order' Type='Factory.OrderReference' Nullable='false'/></ComplexType>
       <Function Name='FindOrders'>
-        <Parameter Name='Prefix' Type='Edm.String' Nullable='false'/>
+        <Parameter Name='function' Type='Factory.FindRequest' Nullable='false'/>
         <ReturnType Type='Collection(Factory.OrderView)'/>
       </Function>
-      <Action Name='ConfirmOrder'><Parameter Name='Order' Type='Factory.OrderReference' Nullable='false'/></Action>
+      <Action Name='ConfirmOrder'><Parameter Name='command' Type='Factory.ConfirmRequest' Nullable='false'/></Action>
       <EntityContainer Name='App'>
+        <ActionImport Name='ConfirmOrder' Action='Factory.ConfirmOrder'/>
+        <FunctionImport Name='FindOrders' Function='Factory.FindOrders'/>
         <EntitySet Name='Orders' EntityType='Factory.FactoryOrder'/>
         <EntitySet Name='OrderView' EntityType='Factory.OrderView'/>
       </EntityContainer>
@@ -44,14 +48,14 @@ internal sealed class DemoOpcenterHandler : HttpMessageHandler
       ""openapi"":""3.0.3"",
       ""info"":{""title"":""Factory Demo"",""version"":""1""},
       ""paths"":{
-        ""/ConfirmOrder"":{""post"":{
+        ""/Factory/odata/ConfirmOrder"":{""post"":{
           ""requestBody"":{""required"":true,""content"":{""application/json"":{""schema"":{""$ref"":""#/components/schemas/Request""}}}},
-          ""responses"":{""200"":{""description"":""Command result""}}
+          ""responses"":{""200"":{""description"":""Command result"",""content"":{""application/json"":{""schema"":{""type"":""object"",""properties"":{""Succeeded"":{""type"":""boolean""}}}}}}}
         }},
         ""/FindOrders(function=@x)"":{""get"":{""responses"":{""200"":{""description"":""Orders""}}}}
       },
       ""components"":{""schemas"":{
-        ""Request"":{""type"":""object"",""properties"":{""command"":{""type"":""object"",""properties"":{
+        ""Request"":{""type"":""object"",""properties"":{""command"":{""type"":""object"",""required"":[""Order""],""properties"":{
           ""Order"":{""$ref"":""#/components/schemas/Order""}
         }}}},
         ""Order"":{""type"":""object"",""required"":[""NId""],""properties"":{""NId"":{""type"":""string"",""maxLength"":64}}}

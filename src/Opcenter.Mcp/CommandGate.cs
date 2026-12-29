@@ -15,7 +15,7 @@ internal sealed record Receipt(Guid RequestId, string Outcome, int? ErrorCode, D
 
 internal sealed class CommandGate(Connection connection, CatalogDiscovery? discovery = null)
 {
-    private sealed record Pending(Preview Preview, Endpoint Endpoint, object Request);
+    private sealed record Pending(Preview Preview, Endpoint? Endpoint, object Request, Published? Published);
 
     private readonly Dictionary<Guid, Pending> pending = new();
     private readonly object sync = new();
@@ -23,22 +23,43 @@ internal sealed class CommandGate(Connection connection, CatalogDiscovery? disco
     public async Task<Preview> PrepareAsync(Endpoint endpoint, JsonElement parameters, Guid requestId,
         string businessId, string reason, CancellationToken ct)
     {
-        var version = discovery?.ValidateBeforeCommand == true
-            ? await discovery.CommandVersion(endpoint, false, ct) : null;
-        return Prepare(endpoint, parameters, requestId, businessId, reason, version);
+        if (discovery == null) return Prepare(endpoint, parameters, requestId, businessId, reason);
+        return await PreparePublished(endpoint.Target, parameters, requestId, businessId, reason, ct);
+    }
+
+    public async Task<Preview> PreparePublished(string target, JsonElement parameters, Guid requestId,
+        string businessId, string reason, CancellationToken ct)
+    {
+        if (discovery == null) throw new ToolError("No live discovery. Nothing sent.");
+        var cached = discovery.Loaded(target.Split('.')[0]);
+        var remote = await discovery.Find("command", target, false, ct);
+        JsonElement input;
+        try { input = Validate(remote); }
+        catch (ToolError) when (cached && discovery.RefreshOnContractMismatch)
+        {
+            remote = await discovery.Find("command", target, true, ct);
+            input = Validate(remote);
+        }
+
+        JsonElement Validate(Published? endpoint) => endpoint == null
+            ? throw new ToolError("Command is not published. Nothing sent.") : endpoint.Validate(parameters);
+        return Register(null, remote, input, requestId, businessId, reason, remote!.Contract.ContractVersion);
     }
 
     public Preview Prepare(Endpoint endpoint, JsonElement parameters, Guid requestId, string businessId, string reason,
-        string? version = null)
+        string? version = null) =>
+        Register(endpoint, null, Contract.Bind(endpoint.Input!, parameters), requestId, businessId, reason, version);
+
+    private Preview Register(Endpoint? endpoint, Published? remote, object request, Guid requestId,
+        string businessId, string reason, string? version)
     {
         if (requestId == Guid.Empty || string.IsNullOrWhiteSpace(businessId) || businessId.Length > 128 ||
             string.IsNullOrWhiteSpace(reason) || reason.Length > 256 || businessId.Any(char.IsControl) || reason.Any(char.IsControl))
             throw new ToolError("Provide a non-empty request UUID, businessId (1–128) and reason (1–256), each on one line.");
 
-        var request = Contract.Bind(endpoint.Input!, parameters);
         var command = JsonSerializer.SerializeToElement(request, Contract.Json);
         if (command.GetRawText().Length > 4096) throw new ToolError("Command too long for human review.");
-        var preview = new Preview(Guid.NewGuid(), requestId, endpoint.Target, businessId, reason, command,
+        var preview = new Preview(Guid.NewGuid(), requestId, remote?.Target ?? endpoint!.Target, businessId, reason, command,
             DateTimeOffset.UtcNow.AddMinutes(5), connection.Enabled, version);
 
         lock (sync)
@@ -46,7 +67,7 @@ internal sealed class CommandGate(Connection connection, CatalogDiscovery? disco
             foreach (var id in pending.Where(x => x.Value.Preview.ExpiresUtc <= DateTimeOffset.UtcNow)
                          .Select(x => x.Key).ToArray()) pending.Remove(id);
             if (pending.Count >= 64) throw new ToolError("Too many active previews. Wait for expiry.");
-            pending.Add(preview.PreviewId, new Pending(preview, endpoint, request));
+            pending.Add(preview.PreviewId, new Pending(preview, endpoint, request, remote));
         }
         return preview;
     }
@@ -86,9 +107,10 @@ internal sealed class CommandGate(Connection connection, CatalogDiscovery? disco
 
         if (File.Exists(entry)) return Previous();
         if (!await confirm(p, ct)) throw new ToolError("User confirmation required. Nothing sent.");
-        if (discovery?.ValidateBeforeCommand == true &&
-            await discovery.CommandVersion(item.Endpoint, true, ct) != p.ContractVersion)
-            throw new ToolError("Command contract changed. Review the new signature and preview again. Nothing sent.");
+        if (item.Published == null && discovery != null)
+            throw new ToolError("Unverified preview. Nothing sent.");
+        using var verified = item.Published is { Contract: var op }
+            ? await discovery!.VerifyCommand(op.App, op.Name, p.ContractVersion!, ct) : null;
         ct.ThrowIfCancellationRequested();
         if (p.ExpiresUtc <= DateTimeOffset.UtcNow) throw new ToolError("Preview expired. Nothing sent.");
 
@@ -102,15 +124,31 @@ internal sealed class CommandGate(Connection connection, CatalogDiscovery? disco
         Receipt receipt;
         try
         {
-            var response = await item.Endpoint.Send(item.Request, ct);
-            var ids = JsonSerializer.SerializeToElement(response, response.GetType(), Contract.Json)
+            bool succeeded;
+            int? errorCode;
+            JsonElement payload;
+            if (item.Published is { Contract: var command })
+            {
+                var response = await OpcenterSdk.CallCommandAsync(command.App, command.Name, p.Command, ct);
+                succeeded = response.Succeeded;
+                errorCode = response.Error?.ErrorCode;
+                payload = response.ToObject<JsonElement>();
+            }
+            else
+            {
+                var response = await item.Endpoint!.Send(item.Request, ct);
+                succeeded = response.Succeeded;
+                errorCode = response.Error?.ErrorCode;
+                payload = JsonSerializer.SerializeToElement(response, response.GetType(), Contract.Json);
+            }
+            var ids = payload
                 .EnumerateObject().Where(f => f.Name.EndsWith("Id", StringComparison.Ordinal) &&
                     f.Value.ValueKind == JsonValueKind.String && f.Value.TryGetGuid(out _))
                 .ToDictionary(f => f.Name, f => f.Value.GetGuid());
-            receipt = new Receipt(p.RequestId, response.Succeeded ? "succeeded" : "rejected",
-                response.Error?.ErrorCode, ids, DateTimeOffset.UtcNow)
+            receipt = new Receipt(p.RequestId, succeeded ? "succeeded" : "rejected",
+                errorCode, ids, DateTimeOffset.UtcNow)
             {
-                Failure = response.Succeeded ? null : new(OpcenterErrorCategory.BusinessError, null,
+                Failure = succeeded ? null : new(OpcenterErrorCategory.BusinessError, null,
                     "OP 拒绝了命令", "根据业务错误码核对当前状态、参数和权限。")
             };
         }

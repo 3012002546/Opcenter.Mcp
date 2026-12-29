@@ -11,6 +11,30 @@ internal static class MetadataComparison
     private sealed record FieldDiff(string Name, string Status, string[] Differences, string[] Unknown,
         object? Local, PropertyMetadata? Remote, bool Navigation);
 
+    public static object CompareSdk(OpcenterCatalog sdk, string app, string? name, string kind,
+        int skip, int take, DateTimeOffset fetchedAt, bool cached)
+    {
+        if (!sdk.Apps.TryGetValue(app, out var loaded)) throw new ToolError("Refresh the App first.");
+        var changes = sdk.CompareWithBuiltIn().Where(d => d.App == app && CatalogDiscovery.Kind(d.Kind) == kind)
+            .ToLookup(d => d.Name);
+        var published = loaded.Contracts.Where(c => CatalogDiscovery.Kind(c.Kind) == kind).ToDictionary(c => c.Name);
+        var names = published.Keys.Union(changes.Select(c => c.Key)).Order(StringComparer.Ordinal).ToArray();
+        string Status(string key)
+        {
+            if (published.GetValueOrDefault(key)?.Issue != null || changes[key].Any(c => c.Path == "$unknown")) return "Unknown";
+            if (changes[key].FirstOrDefault(d => d.Path == "$endpoint") is { } d)
+                return d.Before == null ? "MissingLocal" : "NotDeclared";
+            return changes.Contains(key) ? "Different" : "Match";
+        }
+        if (name == null)
+            return new { app, kind, fetchedAt, cached, stale = false, total = names.Length, skip, take,
+                items = names.Skip(skip).Take(take).Select(n => new { name = n, status = Status(n), differences = changes[n].Count() }) };
+        if (!names.Contains(name)) throw new ToolError("Unknown endpoint.", OpcenterErrorCategory.NotFound);
+        var fields = changes[name].ToArray();
+        return new { app, kind, name, status = Status(name), fetchedAt, cached, stale = false, total = fields.Length,
+            skip, take, fields = fields.Skip(skip).Take(take).Select(d => new { name = d.Path, local = d.Before, remote = d.After }) };
+    }
+
     public static object Compare(Catalog catalog, OpcenterMetadata model, string? name, string kind,
         int skip, int take, DateTimeOffset fetchedAt, bool cached, bool stale = false)
     {
@@ -69,12 +93,13 @@ internal static class MetadataComparison
 
         // Overloads, bound operations and unresolved OP wrappers do not establish a DTO mapping.
         var operations = kind == "function" ? model.Functions : model.Actions;
-        return operations.GroupBy(o => o.Name.Split('.').Last(), StringComparer.Ordinal).ToDictionary(g => g.Key, g =>
+        return operations.SelectMany(o => o.Imports.DefaultIfEmpty(o.Name.Split('.').Last()).Select(alias => (alias, o)))
+            .GroupBy(x => x.alias, x => x.o, StringComparer.Ordinal).ToDictionary(g => g.Key, g =>
         {
             var op = g.First();
             if (g.Count() != 1 || op.IsBound) return new Declaration(op.Name, [], [], false);
             var parameters = op.Parameters;
-            if (parameters.Count == 1 && parameters[0].Name == kind)
+            if (parameters.Count >= 1 && parameters[0].Name == kind)
             {
                 var wrapper = model.ComplexTypes.FirstOrDefault(c => c.Name == parameters[0].Type);
                 if (wrapper == null) return new Declaration(op.Name, [], [], false);
@@ -83,6 +108,12 @@ internal static class MetadataComparison
             return new Declaration(op.Name, parameters.ToArray(), [], true);
         }, StringComparer.Ordinal);
     }
+
+    internal static string[] Conflicts(Dictionary<string, PropertyInfo> local, EntityMetadata model) =>
+        model.Properties.Concat(model.NavigationProperties)
+            .Where(p => local.TryGetValue(p.Name, out var field) &&
+                CompareField(p.Name, field, p, model.NavigationProperties.Contains(p)).Status == "Different")
+            .Select(p => p.Name).ToArray();
 
     private static FieldDiff CompareField(string name, PropertyInfo? property, PropertyMetadata? remote, bool navigation)
     {
